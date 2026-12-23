@@ -2,7 +2,7 @@
 
 Format: [Better Changelogs](https://github.com/NullAngst/Better_Changelogs)
 
-## 2026.12.23 - Fixes for deleting folders, drift review, updates and logs
+## 2026.12.23 - v1.1.0 - Fixes for deleting folders, drift review, updates and logs
 
 * SECURITY: Fixed drift review missing files a compose file names through a YAML anchor, alias or merge key, and folders under `additional_contexts`. A container could change those without the stack being flagged. Stacks that use any of these ask for one review after this update.
 * SECURITY: Fixed files that show up in a build context during the first deploy being approved without anyone seeing them.
