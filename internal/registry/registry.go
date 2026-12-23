@@ -10,6 +10,7 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -23,10 +24,24 @@ import (
 // TTL is how long a remote digest is trusted.
 const TTL = 6 * time.Hour
 
+// errTTL is how long a failed request is remembered. Long enough that a
+// registry that is down isn't asked on every page load, short enough that
+// a network blip doesn't leave an image "unknown" for the rest of the day.
+const errTTL = 10 * time.Minute
+
 type entry struct {
 	digest string
 	err    error
 	at     time.Time
+	local  string // the local digests this was asked for
+}
+
+func (e entry) fresh(now time.Time) bool {
+	ttl := TTL
+	if e.err != nil {
+		ttl = errTTL
+	}
+	return now.Sub(e.at) < ttl
 }
 
 // Checker caches remote digests by reference.
@@ -49,19 +64,28 @@ func (c *Checker) now() time.Time {
 }
 
 // Digest returns the registry's manifest digest for ref, from the cache
-// when it is fresh. Errors are cached too, so a registry that is down
-// isn't asked again on every page load.
-func (c *Checker) Digest(ctx context.Context, ref string) (string, error) {
+// when it is fresh. Errors are cached too, for a shorter time.
+//
+// local is the local image's RepoDigests. When those changed since the
+// last request, the image was pulled again in between, and a cached digest
+// from before that pull would call the image just pulled out of date.
+func (c *Checker) Digest(ctx context.Context, ref string, local ...string) (string, error) {
+	have := strings.Join(local, " ")
 	c.mu.Lock()
-	if e, ok := c.cache[ref]; ok && c.now().Sub(e.at) < TTL {
+	if e, ok := c.cache[ref]; ok && e.fresh(c.now()) && e.local == have {
 		c.mu.Unlock()
 		return e.digest, e.err
 	}
 	c.mu.Unlock()
 
 	digest, err := c.head(ctx, ref)
+	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
+		// The browser left before the registry answered. That says nothing
+		// about the registry, so the next page load asks again.
+		return "", err
+	}
 	c.mu.Lock()
-	c.cache[ref] = entry{digest: digest, err: err, at: c.now()}
+	c.cache[ref] = entry{digest: digest, err: err, at: c.now(), local: have}
 	c.mu.Unlock()
 	return digest, err
 }

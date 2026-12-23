@@ -66,6 +66,9 @@ func (s *Server) autoUpdate(ctx context.Context, st store.Settings, f compose.Fo
 	if s.jobs.Running(f.Name) != nil {
 		return nil, skip("another action was running on this stack")
 	}
+	if err := s.helperGate(); err != nil {
+		return nil, skip(err.Error())
+	}
 	if si, ok := s.self(ctx, st); ok && si.is(f) {
 		// Fleetling's own stack goes through the update helper. It reports
 		// its own result in last-update.log; reconcileSelfUpdate reads it
@@ -146,13 +149,19 @@ func (s *Server) autoUpdate(ctx context.Context, st store.Settings, f compose.Fo
 				return 1
 			}
 			defer e.Close()
-			var changed []string
+			var changed, running []string
+			stopped := false
 			names := make([]string, 0, len(images))
 			for svc := range images {
 				names = append(names, svc)
 			}
 			slices.Sort(names)
 			for _, svc := range names {
+				if before[svc] != "" {
+					running = append(running, svc)
+				} else {
+					stopped = true
+				}
 				info, err := e.ImageInfo(ctx, images[svc])
 				switch {
 				case err != nil:
@@ -175,7 +184,14 @@ func (s *Server) autoUpdate(ctx context.Context, st store.Settings, f compose.Fo
 				j.Linef("fleetling: stopped before up -d: %v", err)
 				return -1
 			}
-			return compose.RunCmd(j, s.runner.Command(s.base, t, "up", "-d"), compose.Quote(s.runner.Args(t, "up", "-d")))
+			up := []string{"up", "-d"}
+			if stopped {
+				// A bare up -d starts every service. Name the ones that ran,
+				// so one that was stopped stays stopped, unless one of these
+				// depends on it.
+				up = append(up, running...)
+			}
+			return compose.RunCmd(j, s.runner.Command(s.base, t, up...), compose.Quote(s.runner.Args(t, up...)))
 		}},
 	}
 	var lines []string
@@ -254,6 +270,10 @@ func serviceImages(configJSON []byte, project string) ([][2]string, error) {
 
 // runSchedules starts every enabled schedule due in the minute now falls
 // in. The scheduler loop calls it once a minute.
+//
+// Fleetling's own stack goes last, once nothing else is running: its
+// update replaces this container and would kill the others' updates
+// halfway. The daily and weekly choices all run at 04:00, so they do meet.
 func (s *Server) runSchedules(now time.Time) []string {
 	ctx := s.base
 	scheds, err := s.store.ListSchedules(ctx)
@@ -266,6 +286,7 @@ func (s *Server) runSchedules(now time.Time) []string {
 		s.log.Error("schedules", "err", err)
 		return nil
 	}
+	own := sync.OnceValues(func() (selfInfo, bool) { return s.self(ctx, st) })
 	var started []string
 	for _, sc := range scheds {
 		if !sc.Enabled || sc.Cron == "" || !schedule.Due(sc.Cron, now) {
@@ -276,11 +297,25 @@ func (s *Server) runSchedules(now time.Time) []string {
 			s.log.Warn("scheduled update for a folder that is gone", "folder", sc.Folder)
 			continue
 		}
+		if si, ok := own(); ok && si.is(f) {
+			s.selfDue = f.Name
+			continue
+		}
 		if _, err := s.autoUpdate(ctx, st, f, "scheduled"); err != nil && !errors.Is(err, errSkipped) {
 			s.log.Error("scheduled update", "stack", f.Name, "err", err)
 		}
 		started = append(started, f.Name)
 	}
+	if s.selfDue == "" || len(s.jobs.Active()) > 0 {
+		return started // not due, or looked at again next minute
+	}
+	if f, ok := loadFolder(st, s.selfDue); ok {
+		if _, err := s.autoUpdate(ctx, st, f, "scheduled"); err != nil && !errors.Is(err, errSkipped) {
+			s.log.Error("scheduled update", "stack", f.Name, "err", err)
+		}
+		started = append(started, f.Name)
+	}
+	s.selfDue = ""
 	return started
 }
 
@@ -519,7 +554,7 @@ func (s *Server) imageStatus(ctx context.Context, e Engine, ref, run string) (re
 	if len(info.RepoDigests) == 0 {
 		return registry.StatusLocal, "built here, nothing to compare"
 	}
-	d, err := s.reg.Digest(ctx, ref)
+	d, err := s.reg.Digest(ctx, ref, info.RepoDigests...)
 	if err != nil {
 		return registry.StatusUnknown, shortErr(err)
 	}

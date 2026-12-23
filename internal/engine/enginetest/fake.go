@@ -39,6 +39,15 @@ type Container struct {
 	Networks []string // networks attached
 	Health   string   // reported by inspect when set: healthy, unhealthy, starting
 	Restart  string   // restart policy, reported by inspect and set by update
+	GoneFile string   // once this file exists the container is gone, as after `down`
+}
+
+func (c *Container) gone() bool {
+	if c.GoneFile == "" {
+		return false
+	}
+	_, err := os.Stat(c.GoneFile)
+	return err == nil
 }
 
 // Network is a fake network.
@@ -163,10 +172,13 @@ var versionPrefix = regexp.MustCompile(`^/v[0-9.]+`)
 func (e *Engine) find(id string) *Container {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if c := e.containers[id]; c != nil {
+	if c := e.containers[id]; c != nil && !c.gone() {
 		return c
 	}
 	for _, c := range e.containers {
+		if c.gone() {
+			continue
+		}
 		if c.Name == id || strings.HasPrefix(c.ID, id) {
 			return c
 		}
@@ -206,6 +218,9 @@ func (e *Engine) serve(w http.ResponseWriter, r *http.Request) {
 		var out []map[string]any
 		e.mu.Lock()
 		for _, c := range e.containers {
+			if c.gone() {
+				continue
+			}
 			state := "exited"
 			if c.Running {
 				state = "running"

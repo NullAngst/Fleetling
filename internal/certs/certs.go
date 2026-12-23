@@ -44,6 +44,10 @@ type Options struct {
 	KeyFile  string   // and its key
 	Hosts    []string // extra names and IPs for a generated certificate
 	Now      func() time.Time
+	// Renewed is called when a generated certificate is replaced while the
+	// server runs, with the new certificate or the reason it failed. Can be
+	// nil.
+	Renewed func(leaf *x509.Certificate, err error)
 }
 
 // Result is a ready TLS configuration plus what to tell the user.
@@ -140,7 +144,7 @@ func selfSigned(o Options) (*Result, error) {
 		}
 		generated = true
 	}
-	rn := &renewer{cert: &c, certPath: certPath, keyPath: keyPath, names: want, now: o.Now}
+	rn := &renewer{cert: &c, certPath: certPath, keyPath: keyPath, names: want, now: o.Now, renewed: o.Renewed}
 	cfg := baseConfig()
 	cfg.GetCertificate = rn.get
 	return &Result{Config: cfg, Fingerprint: Fingerprint(c.Leaf), Generated: generated, SelfSigned: true, NotAfter: c.Leaf.NotAfter, Names: names(c.Leaf)}, nil
@@ -154,15 +158,25 @@ type renewer struct {
 	certPath, keyPath string
 	names             []string
 	now               func() time.Time
+	renewed           func(*x509.Certificate, error)
+	retry             time.Time // after a failed renewal, when to try again
 }
 
 func (r *renewer) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.now().Add(renewBefore).After(r.cert.Leaf.NotAfter) {
-		if c, err := generate(r.certPath, r.keyPath, r.names, r.now()); err == nil {
-			r.cert = &c
-		}
+	now := r.now()
+	if !now.Add(renewBefore).After(r.cert.Leaf.NotAfter) || now.Before(r.retry) {
+		return r.cert, nil
+	}
+	c, err := generate(r.certPath, r.keyPath, r.names, now)
+	if err == nil {
+		r.cert = &c
+	} else {
+		r.retry = now.Add(time.Hour)
+	}
+	if r.renewed != nil {
+		r.renewed(c.Leaf, err)
 	}
 	return r.cert, nil
 }

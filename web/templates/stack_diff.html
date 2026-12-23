@@ -18,7 +18,7 @@
   <div class="actions">
     <button type="submit" name="step" value="save" class="primary">Save</button>
     {{if $d.CanRedeploy}}<button type="submit" name="step" value="save_deploy">Save and redeploy</button>{{end}}
-    <a href="/stacks/{{$d.Folder.Name}}/edit">Back to the editor</a>
+    <button type="submit" name="step" value="edit" class="link">Back to the editor</button>
   </div>
   {{if $d.CanRedeploy}}<p class="muted">Save and redeploy runs <span class="mono">docker compose ... up -d --remove-orphans</span>.</p>{{end}}
 </form>

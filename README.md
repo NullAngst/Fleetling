@@ -30,7 +30,7 @@ Every phase of the build plan is built. What works:
 - The converter: Podman Quadlet units through podlet and Kubernetes manifests through kompose, with a lint that lists what won't survive the trip.
 - Auto-update per stack on a schedule, an "update available" check per image, and a skip for any stack whose files changed outside Fleetling.
 
-Checking it every month or so is in [`maintenance.md`](maintenance.md). What changed and when is in [`changes.md`](changes.md).
+Checking it every month or so is in [`maintenance.md`](maintenance.md). What changed and when is in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Prerequisites
 
@@ -144,7 +144,7 @@ Open Import in the sidebar. Nothing is redeployed: the importer writes files, an
 1. Make an API token in Portainer under My account, Access tokens. A username and password work too.
 2. Enter Portainer's URL, like `https://192.168.1.10:9443`, and the token. Leave Skip TLS verify ticked, since Portainer ships a self-signed certificate. The credentials stay in memory for that import only and never touch the disk.
 3. Check the preview. For each compose stack it shows the project name, the folder it will go in, the env var count and any warnings. Swarm and Kubernetes stacks are listed as skipped. Stacks deployed from git are flagged, and the repo URL lands in `.fleetling.toml`.
-4. Fix any folder the guess got wrong. The guess is the `/opt/<folder>` the compose file mounts most; a tie or no match falls back to the stack name and says so. A folder that already holds a stack is refused.
+4. Fix any folder the guess got wrong. The guess is the `/opt/<folder>` the compose file mounts most; a tie or no match falls back to the stack name and says so. A folder that already holds a stack is refused, and so is one that has a `.env` or `stack.env` the import would overwrite.
 5. Approve the relative-path rewrites, if any are listed. Portainer resolved `./data` against its own folder, so the running container really uses something like `/opt/portainer/compose/3/data`. The preview shows that diff, and the rewrite keeps the stack pointed at the same data once it moves.
 6. Write. Each stack gets `compose.yaml` exactly as Portainer returned it, `.env` from Portainer's env vars at mode 600, and `.fleetling.toml`. If the compose file reads Portainer's `stack.env`, the vars go there and `.env` becomes a symlink to it, since Compose only reads `.env` for `${VARIABLE}` interpolation.
 7. Check the result page. Every imported stack should show Running with no deploy. One that says the project name didn't match means its containers are still External: stop and look before going further.
@@ -184,7 +184,7 @@ Open Updates and click Update Fleetling. The same button is on Fleetling's own s
 
 ### Is there a new version?
 
-The Updates page tells you. Fleetling asks GitHub three things, at most every 6 hours: the `VERSION` file on `main`, the newest release, and the newest commit on `main`. Those are anonymous requests to `raw.githubusercontent.com` and `api.github.com`, and nothing about your server goes with them but its address. It says an update is available when:
+The Updates page tells you. Fleetling asks GitHub three things, at most every 6 hours, or 10 minutes after a try that failed: the `VERSION` file on `main`, the newest release, and the newest commit on `main`. Those are anonymous requests to `raw.githubusercontent.com` and `api.github.com`, and nothing about your server goes with them but its address. It says an update is available when:
 
 - `main` has a higher version than the one running, or
 - `main` has commits newer than the running image, with the same version. That's usually the weekly dependency update, which doesn't bump the version. The install compose file builds from `main`, so Update brings those in too.
@@ -211,6 +211,8 @@ The confirm shows that exact line. The image is given by ID, not by tag, since t
 The tradeoff of the extra tag: one previous image per service stays on disk. "Prune all unused" on the Images page removes it like any other unused image.
 
 Every step goes to `<data>/last-update.log`. The browser shows "Updating, reconnecting", polls `/healthz` until a new process answers, then opens that log. If the helper fails before it replaces anything (a build error, a registry that won't answer), the old Fleetling keeps running, and the page says so and stops waiting. A second helper is refused while `fleetling-updater` exists. Restart goes through the helper too, for the same reason.
+
+Every compose command runs inside Fleetling's container, so replacing it would cut off whatever is running on your other stacks. Update and Restart are refused while any action runs, and no action starts while the helper is at work.
 
 On Fleetling's own stack, Stop, Down and Remove are greyed out with the reason next to each. Use the host for those.
 
@@ -250,7 +252,7 @@ The confirm dialog shows that exact line before anything runs. Output streams to
 | Button | Runs |
 | --- | --- |
 | Deploy | `up -d` |
-| Update | `pull`, then `up -d` |
+| Update | `pull --ignore-buildable`, then `up -d` |
 | Restart | `restart` |
 | Recreate | `up -d --force-recreate` |
 | Start, Stop | `start`, `stop` |
@@ -264,7 +266,8 @@ A few things worth knowing:
 
 - Your compose file is saved byte for byte, comments and all. Fleetling never adds labels, `x-` keys or a `name:`. The project name lives in `.fleetling.toml` and goes to Compose with `-p`. Browsers send CRLF line endings from text boxes; those are turned back into LF unless the file already used CRLF.
 - Saving runs `docker compose config -q` first and refuses a file Compose rejects. Tick "Save anyway" to keep a half-finished file.
-- `.env` is saved at mode 600. On the Env tab, values for keys containing PASS, SECRET, TOKEN or KEY are blurred until you click them. If `.env` is a symlink to another file in the stack folder, the edit goes to that file and the link stays.
+- `.env` is saved at mode 600. On the Env tab, values for keys containing PASS, SECRET, TOKEN or KEY are blurred until you click them. If `.env` or the compose file is a symlink to another file in the stack folder, the edit goes to that file and the link stays.
+- Creating a stack in a folder that already has a `.env` never overwrites it. Leave the .env box empty and the stack uses the one that's there.
 - Files written into an existing folder keep that folder's owner. `/opt/jellyfin` stays owned by whoever owned it.
 - On the first deploy, Fleetling notes which bind sources don't exist yet, and records the ones Docker created as `created_paths` in `.fleetling.toml`. Docker makes those as root-owned folders, and they are what Remove offers to clean up.
 - If a compose file mounts the stack folder itself, like `- /opt/copyparty:/cfg`, the stack page says so. A compromised container that can write its own `compose.yaml` could add `privileged: true` or a `/:/host` mount. Fleetling catches that (see "Changes made outside Fleetling" below), but moving the app's data into a subfolder like `/opt/copyparty/cfg` means it can't happen in the first place. The same goes for any container that mounts `/opt` itself: it can also read `fleetling.db` in `/opt/fleetling/data`, which holds the session secret. Set `FLEETLING_DATA` to a path outside the root, on its own volume, if you run one.
@@ -272,7 +275,7 @@ A few things worth knowing:
 
 ## Changes made outside Fleetling
 
-Fleetling keeps a record of every managed stack's deployment files: the compose file, `.env`, `.fleetling.toml`, every `env_file` a service names, every file pulled in with `include:` or `extends:`, and every local build context with its Dockerfile. The record is updated whenever Fleetling writes those files itself (create, save, import, the converter, the first deploy's path tracking, moving engines) and when you approve a review or click Manage. It lives in Fleetling's database, not in the stack folder, so a container that can write its own folder can't rewrite it too.
+Fleetling keeps a record of every managed stack's deployment files: the compose file, `.env`, `.fleetling.toml`, every `env_file` a service names, every file pulled in with `include:` or `extends:`, and every local build context with its Dockerfile, `additional_contexts` included. Files named through a YAML anchor, alias or merge key count too. The record is updated whenever Fleetling writes those files itself (create, save, import, the converter, the first deploy's path tracking, moving engines) and when you approve a review or click Manage. It lives in Fleetling's database, not in the stack folder, so a container that can write its own folder can't rewrite it too.
 
 When Fleetling writes a file, only that file's record changes, and it's taken from the bytes Fleetling wrote, not read back from disk. Every other file keeps the state you last approved. That matters on a first deploy: the containers have just started, and one that rewrites its own `compose.yaml` while Fleetling records `created_paths` still gets flagged.
 
@@ -292,9 +295,9 @@ Build contexts are walked the way the builder sends them:
 - Symlinks are recorded by where they point, not followed.
 - The walk stops at 5000 files or 256 MB. Past that, the stack page says the build context is only partly covered, and files past the cap aren't checked at all. A `.dockerignore` that drops `node_modules`, `.git` and build output usually brings a context well under it.
 
-Updating from an older Fleetling flags every stack that builds from a local folder once, since its context wasn't recorded before. One review each.
+Updating from an older Fleetling flags a stack once when the new version covers files the old one didn't: local build contexts, `additional_contexts`, and files named through an anchor, alias or merge key. One review each.
 
-Not covered: git build contexts (fetched fresh on every build), and files behind `configs:` and `secrets:`, which apps often rewrite themselves.
+Not covered: git build contexts (fetched fresh on every build), files behind `configs:` and `secrets:`, which apps often rewrite themselves, paths with a `${VARIABLE}` in them, and files that only an included or extended file names. The included or extended file itself is covered.
 
 ## Removing a stack
 
@@ -317,7 +320,7 @@ The rules each path has to pass, every one of them tested:
 
 1. It's under the stack root, and it isn't the root itself.
 2. With symlinks resolved, it's still under the root. A link pointing out of the root is refused.
-3. No other stack's compose file names it, nothing inside it, and nothing it sits inside. Same for every mount of every other container on every engine. Fleetling runs `docker compose config` on every stack on disk to build that list, so `${VARIABLES}` count.
+3. No other stack's compose file names it, nothing inside it, and nothing it sits inside. Same for every mount of every other container on every engine. Fleetling runs `docker compose config` on every stack on disk to build that list, so `${VARIABLES}` count, and so do services behind `profiles:`. A stack whose compose file isn't valid YAML could be using anything, so nothing can be ticked until it's fixed. After `down`, this stack's own containers count too: `down` leaves services behind `profiles:` running, and their folders stay.
 4. It isn't a mount point and has none inside it. Fleetling reads the kernel's mount table and also compares device IDs, so your NAS at `/opt/media` survives.
 5. Deleting never follows a symlink. A link is removed as a link, and its target stays.
 6. Bind sources outside the root, like `/dev/dri` or the Docker socket, are never offered. The page lists them as "never offered" so you know they were seen.
@@ -337,11 +340,11 @@ A few things worth knowing:
 
 Container actions go through the Engine API, the same calls `docker stop` and friends make. The confirm shows the equivalent command, like `docker kill gitea`, and that line goes in the action log. Remove opens the same kind of page as a stack's: it runs `docker rm -f` (stop and delete, named volumes stay) and offers the container's own bind sources under the root, with the same rules and the same typed confirm. A path another service in the same stack uses is kept. Recreate on a container in a managed stack runs `docker compose ... up -d --force-recreate --no-deps <service>`, so it picks up compose file changes the way Compose would.
 
-Logs keep their colors. Containers without a TTY send stdout and stderr interleaved with 8-byte frame headers; Fleetling splits those properly, and stderr lines show in red. The stack Logs tab runs `docker compose logs`, so every line carries its service name. Following stops the moment you leave the page.
+Logs keep their colors. Containers without a TTY send stdout and stderr interleaved with 8-byte frame headers; Fleetling splits those properly, and stderr lines show in red. The stack Logs tab runs `docker compose logs`, so every line carries its service name. Tail and since work the same for both. Following stops the moment you leave the page.
 
 The shell starts `/bin/bash` if the image has it and `/bin/sh` if not, in one exec. Set Command to run something else (it's split on spaces, not run through a shell) and User to run as someone other than the image default. Resizing the browser resizes the terminal. Distroless and scratch images have no shell at all, and the terminal says so instead of hanging. Each session goes in the action log as `docker exec -it ...` with its exit code. What you type is never logged.
 
-Fleetling's own container can't be stopped, restarted, killed or removed from its own page. Logs, shell and inspect work.
+Fleetling's own container can't be stopped, restarted, killed or removed from its own page. Logs, shell and inspect work. The networks page won't disconnect it either.
 
 ## Networks, images and volumes
 
@@ -400,7 +403,7 @@ Builds in the sidebar is for images that aren't part of a stack:
 3. Click Check command. The page shows the exact `docker build` line.
 4. Click Build. The log streams live and lands in the action log.
 
-A token in an `https://user:token@...` URL is stripped from the action log and the page, and scrubbed from the stored output. Save a build as a recipe and it gets a Run button on the Builds page. Recipes live in Fleetling's database (mode 600), git URLs as typed, token included. While a build runs, the token is also on the `docker build` command line, which anything that can list processes in Fleetling's container can read. Use a read-only token scoped to that one repository.
+A token in an `https://user:token@...` URL is stripped from the action log and the page, and scrubbed from the build output, live and stored. Save a build as a recipe and it gets a Run button on the Builds page. Recipes live in Fleetling's database (mode 600), git URLs as typed, token included. While a build runs, the token is also on the `docker build` command line, which anything that can list processes in Fleetling's container can read. Use a read-only token scoped to that one repository.
 
 On Podman, builds run with BuildKit off, so `--progress` isn't passed and the output looks like the classic builder's.
 
@@ -445,11 +448,11 @@ Every run, scheduled or from the "Pull and redeploy now" button:
 2. Skips a stack with nothing running. An update never starts a stack you stopped or took down. If the engine doesn't answer, there's no telling, so that's a skip too.
 3. Records the image ID each running service uses.
 4. Runs `pull --ignore-buildable`. Services that build aren't pulled.
-5. Runs `up -d` only if an image ID changed, so nothing is recreated for no reason.
+5. Runs `up -d` only if an image ID changed, so nothing is recreated for no reason. When some of the stack's services are stopped, `up -d` names the ones that were running, so a stopped one stays stopped unless a running one depends on it.
 
-A failed run goes in the action log and puts "auto-update failed" on the stack in the list until the next good run. Fleetling's own stack uses the same schedule, through the update helper.
+A failed run goes in the action log and puts "auto-update failed" on the stack in the list until the next good run. Fleetling's own stack uses the same schedule, through the update helper. It goes last: when it's due at the same time as other stacks, it waits until nothing else is running.
 
-The Updates tab also checks each image against its registry: it compares the image's local `RepoDigests` with the digest the tag points at now, from a `HEAD` request, and shows "update available" per service. That request goes out anonymously, through `github.com/google/go-containerregistry`, and each result is cached for six hours. Private registries aren't checked; they show as unknown. Images you built yourself have nothing to compare and say so.
+The Updates tab also checks each image against its registry: it compares the image's local `RepoDigests` with the digest the tag points at now, from a `HEAD` request, and shows "update available" per service. That request goes out anonymously, through `github.com/google/go-containerregistry`, and each result is cached for six hours, or ten minutes when the registry didn't answer. Private registries aren't checked; they show as unknown. Images you built yourself have nothing to compare and say so.
 
 ## How stacks are listed
 

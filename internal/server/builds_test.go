@@ -143,6 +143,9 @@ func TestBuildGitTokenStaysOutOfLog(t *testing.T) {
 	j := h.s.jobs.Get(strings.TrimPrefix(w.Header().Get("Location"), "/jobs/"))
 	j.Wait(context.Background())
 	waitDone(h, j.Target)
+	if out := strings.Join(j.Tail(200), "\n"); !strings.Contains(out, "load git source") || strings.Contains(out, "ghp_secret123") {
+		t.Errorf("live output: %s", out)
+	}
 	acts, _ := h.s.store.ListActions(context.Background(), "build/app", 5, 0)
 	if len(acts) != 1 || acts[0].Command != shown || strings.Contains(acts[0].Command+acts[0].Output, "ghp_secret123") {
 		t.Errorf("action log: %+v", acts)

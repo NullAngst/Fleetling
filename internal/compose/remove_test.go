@@ -506,3 +506,48 @@ func TestConfigVolumesAndImages(t *testing.T) {
 		t.Errorf("images %v", imgs)
 	}
 }
+
+// Compose resolves aliases and merge keys before anything else, so a path
+// behind one is a reference like any other.
+func TestStaticReferencesFollowsAliases(t *testing.T) {
+	text := `x-common: &common
+  env_file: common.env
+  volumes: &vols
+    - /opt/media:/media
+    - &cfg ./conf:/conf
+services:
+  a:
+    <<: *common
+    image: x
+  b:
+    image: x
+    volumes: *vols
+  c:
+    <<: [*common]
+    volumes: [*cfg]
+    build: {context: ., additional_contexts: {lib: ../lib, base: docker-image://alpine}}
+`
+	refs, unresolved := StaticReferences([]byte(text), "/opt/app")
+	var got []string
+	for _, r := range refs {
+		got = append(got, r.Service+" "+r.Path)
+	}
+	slices.Sort(got)
+	want := []string{
+		"a /opt/app/common.env", "a /opt/app/conf", "a /opt/media",
+		"b /opt/app/conf", "b /opt/media",
+		"c /opt/app", "c /opt/app/common.env", "c /opt/app/conf", "c /opt/lib",
+	}
+	if !slices.Equal(got, want) || len(unresolved) != 0 {
+		t.Errorf("got %q (unresolved %q)\nwant %q", got, unresolved, want)
+	}
+}
+
+func TestStaticReferencesReportsBadYAML(t *testing.T) {
+	if _, unresolved := StaticReferences([]byte("services:\n  a:\n\timage: x\n"), "/opt/app"); len(unresolved) == 0 {
+		t.Error("a file that doesn't parse looked like one with no paths in it")
+	}
+	if refs, unresolved := StaticReferences(nil, "/opt/app"); len(refs)+len(unresolved) != 0 {
+		t.Error("an empty file has nothing in it to report")
+	}
+}

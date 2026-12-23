@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/NullAngst/Fleetling/internal/compose"
 )
 
 // Tools names the binaries the converter shells out to. Empty fields use
@@ -64,7 +66,7 @@ func run(ctx context.Context, dir, stdin string, name string, args ...string) ([
 		return nil, nil, err
 	}
 	defer os.RemoveAll(home)
-	c := exec.CommandContext(ctx, name, args...)
+	c := compose.StopGently(exec.CommandContext(ctx, name, args...))
 	c.Dir = dir
 	c.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NO_COLOR=1", "RUST_BACKTRACE=0", "RUST_LIB_BACKTRACE=0"}
 	if stdin != "" {

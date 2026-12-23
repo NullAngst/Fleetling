@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/NullAngst/Fleetling/internal/compose"
+	"github.com/NullAngst/Fleetling/internal/portainer"
 )
 
 // A container that rewrites its compose file while its first deploy runs
@@ -129,22 +130,29 @@ func TestUpdateSkipsWhenEngineUnreachable(t *testing.T) {
 // fixing the folder works.
 func TestImportRefusalLeavesFolderUntouched(t *testing.T) {
 	h := newHarness(t)
-	dir := filepath.Join(h.root, "app")
-	os.MkdirAll(dir, 0o755)
-	os.WriteFile(filepath.Join(dir, ".env"), []byte("KEEP=1\n"), 0o600)
-	c := &importCandidate{Name: "app", StackEnv: true}
-	if _, err := h.s.writeImport(dir, c, "services: {a: {image: x}}\n", nil); err == nil {
-		t.Fatal("import over an existing .env went ahead")
-	}
-	entries, _ := os.ReadDir(dir)
-	if len(entries) != 1 {
-		var names []string
-		for _, e := range entries {
-			names = append(names, e.Name())
+	for _, c := range []struct {
+		have     string
+		stackEnv bool
+		env      []portainer.Pair
+	}{
+		{".env", true, nil},
+		{"stack.env", true, nil},
+		{".env", false, []portainer.Pair{{Name: "TZ", Value: "UTC"}}},
+	} {
+		dir := t.TempDir()
+		os.WriteFile(filepath.Join(dir, c.have), []byte("KEEP=1\n"), 0o600)
+		if _, err := h.s.writeImport(dir, &importCandidate{Name: "app", StackEnv: c.stackEnv}, "services: {a: {image: x}}\n", c.env); err == nil {
+			t.Errorf("%+v: import over an existing file went ahead", c)
 		}
-		t.Fatalf("refused import left files behind: %v", names)
-	}
-	if _, isStack := compose.ReadFolder(dir); isStack {
-		t.Fatal("the folder now counts as a stack")
+		entries, _ := os.ReadDir(dir)
+		if len(entries) != 1 {
+			t.Errorf("%+v: refused import left files behind: %v", c, entries)
+		}
+		if got, _ := os.ReadFile(filepath.Join(dir, c.have)); string(got) != "KEEP=1\n" {
+			t.Errorf("%+v: %s is now %q", c, c.have, got)
+		}
+		if _, isStack := compose.ReadFolder(dir); isStack {
+			t.Errorf("%+v: the folder now counts as a stack", c)
+		}
 	}
 }

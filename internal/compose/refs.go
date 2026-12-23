@@ -115,13 +115,14 @@ func ConfigReferences(configJSON []byte) ([]Reference, error) {
 // A value built from a variable, like ${DATA}/plex, is cut back to the
 // last folder written out in full. When nothing usable is left the value
 // goes into unresolved, so the caller knows this stack's paths aren't
-// fully known.
+// fully known. Text that isn't valid YAML goes there whole.
 func StaticReferences(composeText []byte, dir string) (refs []Reference, unresolved []string) {
-	var doc yaml.Node
-	if yaml.Unmarshal(composeText, &doc) != nil || len(doc.Content) == 0 {
-		return nil, nil
+	root, err := YAMLRoot(composeText)
+	if err != nil {
+		// Not YAML right now, a half-finished edit for example. It may name
+		// any path at all, which is not the same as naming none.
+		return nil, []string{"the paths in it"}
 	}
-	root := doc.Content[0]
 	add := func(raw, svc, what string) {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -136,84 +137,53 @@ func StaticReferences(composeText []byte, dir string) (refs []Reference, unresol
 			refs = append(refs, Reference{Path: p, Service: svc, What: what, Partial: partial})
 		}
 	}
-	scalar := func(n *yaml.Node) string {
-		if n != nil && n.Kind == yaml.ScalarNode {
-			return n.Value
-		}
-		return ""
-	}
 
-	if svcs := mapValue(root, "services"); svcs != nil && svcs.Kind == yaml.MappingNode {
-		for i := 0; i+1 < len(svcs.Content); i += 2 {
-			name, svc := svcs.Content[i].Value, svcs.Content[i+1]
-			if vols := mapValue(svc, "volumes"); vols != nil && vols.Kind == yaml.SequenceNode {
-				for _, v := range vols.Content {
-					switch v.Kind {
-					case yaml.ScalarNode:
-						src, _, _ := strings.Cut(v.Value, ":")
-						if looksLikePath(src) {
-							add(src, name, "bind mount")
-						}
-					case yaml.MappingNode:
-						if t := scalar(mapValue(v, "type")); t == "bind" || t == "" && looksLikePath(scalar(mapValue(v, "source"))) {
-							add(scalar(mapValue(v, "source")), name, "bind mount")
-						}
-					}
-				}
-			}
-			if ef := mapValue(svc, "env_file"); ef != nil {
-				addEnvFiles(ef, func(n *yaml.Node) { add(scalar(n), name, "env file") })
-			}
-			switch b := mapValue(svc, "build"); {
-			case b == nil:
-			case b.Kind == yaml.ScalarNode:
-				if !isRemoteContext(b.Value) {
-					add(b.Value, name, "build context")
-				}
-			case b.Kind == yaml.MappingNode:
-				if ctx := scalar(mapValue(b, "context")); ctx != "" && !isRemoteContext(ctx) {
-					add(ctx, name, "build context")
-				}
-			}
-			if ext := mapValue(svc, "extends"); ext != nil && ext.Kind == yaml.MappingNode {
-				add(scalar(mapValue(ext, "file")), name, "extends file")
-			}
-		}
-	}
-	if inc := mapValue(root, "include"); inc != nil && inc.Kind == yaml.SequenceNode {
-		for _, it := range inc.Content {
-			switch it.Kind {
+	for _, svc := range Pairs(MapValue(root, "services")) {
+		name := svc.Key
+		for _, v := range Items(MapValue(svc.Value, "volumes")) {
+			switch v.Kind {
 			case yaml.ScalarNode:
-				add(it.Value, "", "include")
-			case yaml.MappingNode:
-				p := mapValue(it, "path")
-				if p != nil && p.Kind == yaml.SequenceNode {
-					for _, x := range p.Content {
-						add(scalar(x), "", "include")
-					}
-				} else {
-					add(scalar(p), "", "include")
+				if src, _, _ := strings.Cut(v.Value, ":"); looksLikePath(src) {
+					add(src, name, "bind mount")
 				}
-				if pd := scalar(mapValue(it, "project_directory")); pd != "" {
-					add(pd, "", "include")
+			case yaml.MappingNode:
+				src := Scalar(MapValue(v, "source"))
+				if t := Scalar(MapValue(v, "type")); t == "bind" || t == "" && looksLikePath(src) {
+					add(src, name, "bind mount")
 				}
 			}
 		}
+		for _, p := range envFiles(MapValue(svc.Value, "env_file")) {
+			add(p, name, "env file")
+		}
+		if b := MapValue(svc.Value, "build"); b != nil {
+			ctx := Scalar(b)
+			if b.Kind == yaml.MappingNode {
+				ctx = Scalar(MapValue(b, "context"))
+			}
+			if !isRemoteContext(ctx) {
+				add(ctx, name, "build context")
+			}
+			for _, p := range additionalContexts(b) {
+				add(p, name, "build context")
+			}
+		}
+		add(Scalar(MapValue(MapValue(svc.Value, "extends"), "file")), name, "extends file")
+	}
+	for _, it := range Items(MapValue(root, "include")) {
+		for _, p := range includePaths(it) {
+			add(p, "", "include")
+		}
+		add(Scalar(MapValue(it, "project_directory")), "", "include")
 	}
 	for _, sect := range []struct{ key, what string }{{"configs", "config file"}, {"secrets", "secret file"}} {
-		if m := mapValue(root, sect.key); m != nil && m.Kind == yaml.MappingNode {
-			for i := 1; i < len(m.Content); i += 2 {
-				add(scalar(mapValue(m.Content[i], "file")), "", sect.what)
-			}
+		for _, p := range Pairs(MapValue(root, sect.key)) {
+			add(Scalar(MapValue(p.Value, "file")), "", sect.what)
 		}
 	}
-	if m := mapValue(root, "volumes"); m != nil && m.Kind == yaml.MappingNode {
-		for i := 1; i < len(m.Content); i += 2 {
-			if opts := mapValue(m.Content[i], "driver_opts"); opts != nil {
-				if dev := scalar(mapValue(opts, "device")); looksLikePath(dev) {
-					add(dev, "", "volume device")
-				}
-			}
+	for _, p := range Pairs(MapValue(root, "volumes")) {
+		if dev := Scalar(MapValue(MapValue(p.Value, "driver_opts"), "device")); looksLikePath(dev) {
+			add(dev, "", "volume device")
 		}
 	}
 	sortRefs(refs)

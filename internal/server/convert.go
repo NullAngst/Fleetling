@@ -78,7 +78,7 @@ func (s *Server) convertInput(st store.Settings, r *http.Request, d *convertData
 		if !ok || f.ComposeFile == "" {
 			return convert.Input{}, f, errors.New("no compose file in that stack folder")
 		}
-		b, err := readCapped(filepath.Join(f.Dir, f.ComposeFile), 4<<20)
+		b, err := compose.ReadFile(filepath.Join(f.Dir, f.ComposeFile))
 		if err != nil {
 			return convert.Input{}, f, err
 		}

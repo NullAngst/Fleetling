@@ -2,8 +2,12 @@ package registry
 
 import (
 	"context"
+	"io"
+	"log"
+	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,5 +81,83 @@ func TestDigestAndCompare(t *testing.T) {
 	}
 	if _, err := c.Digest(context.Background(), host+"/missing:latest"); err == nil {
 		t.Error("missing repo gave a digest")
+	}
+}
+
+// countingRegistry answers with a registry that counts requests, and fails
+// them all while down is set.
+func countingRegistry(t *testing.T) (host string, hits *atomic.Int32, down *atomic.Bool) {
+	t.Helper()
+	hits, down = &atomic.Int32{}, &atomic.Bool{}
+	real := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if down.Load() {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		real.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return strings.TrimPrefix(srv.URL, "http://"), hits, down
+}
+
+// A failure is remembered, but not for the six hours a digest is.
+func TestFailureIsRetriedSoon(t *testing.T) {
+	host, hits, down := countingRegistry(t)
+	ref := host + "/app:latest"
+	want := push(t, ref)
+	now := time.Now()
+	c := NewChecker()
+	c.Now = func() time.Time { return now }
+	down.Store(true)
+	if _, err := c.Digest(context.Background(), ref); err == nil {
+		t.Fatal("a registry that is down gave a digest")
+	}
+	n := hits.Load()
+	now = now.Add(errTTL - time.Second)
+	if _, err := c.Digest(context.Background(), ref); err == nil || hits.Load() != n {
+		t.Errorf("asked again right away (%d requests, %v)", hits.Load()-n, err)
+	}
+	down.Store(false)
+	now = now.Add(2 * time.Second)
+	if d, err := c.Digest(context.Background(), ref); err != nil || d != want {
+		t.Errorf("after %s: %q %v", errTTL, d, err)
+	}
+}
+
+// A page load that is cut off says nothing about the registry.
+func TestCancelledRequestIsNotCached(t *testing.T) {
+	host, _, _ := countingRegistry(t)
+	ref := host + "/app:latest"
+	want := push(t, ref)
+	c := NewChecker()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.Digest(ctx, ref); err == nil {
+		t.Fatal("a cancelled request gave a digest")
+	}
+	if d, err := c.Digest(context.Background(), ref); err != nil || d != want {
+		t.Errorf("next request: %q %v", d, err)
+	}
+}
+
+// A pull moves the local image past a digest cached before it. The image
+// just pulled must not be called out of date for the next six hours.
+func TestPullAsksAgain(t *testing.T) {
+	host, hits, _ := countingRegistry(t)
+	ref, repo := host+"/app:latest", host+"/app@"
+	old := push(t, ref)
+	c := NewChecker()
+	c.Digest(context.Background(), ref, repo+old)
+	newer := push(t, ref)
+	d, _ := c.Digest(context.Background(), ref, repo+newer)
+	if Compare(ref, []string{repo + newer}, d) != StatusCurrent {
+		t.Error("the image just pulled is flagged as out of date")
+	}
+	n := hits.Load()
+	c.Digest(context.Background(), ref, repo+newer)
+	if hits.Load() != n {
+		t.Error("an unchanged local image didn't use the cache")
 	}
 }

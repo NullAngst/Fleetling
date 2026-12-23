@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,8 @@ type Job struct {
 	Started time.Time
 	Label   string // what the job page calls it, e.g. "Remove gitea"
 	Back    string // where the job page links back to
+
+	scrub func(string) string // nil when there is nothing to hide
 
 	mu       sync.Mutex
 	lines    []string
@@ -67,6 +70,9 @@ type JobSpec struct {
 	Label  string
 	Back   string
 	Steps  []Step
+	// Scrub, when set, is applied to every output line before it is kept,
+	// so a secret in the output reaches neither the page nor the log.
+	Scrub func(string) string
 	// Before runs first; an error fails the job without running any step.
 	Before func(ctx context.Context, j *Job) error
 	// Guard runs before every step. An error stops the job there, the same
@@ -82,6 +88,9 @@ type JobSpec struct {
 
 // Line appends one output line.
 func (j *Job) Line(s string) {
+	if j.scrub != nil {
+		s = j.scrub(s)
+	}
 	j.mu.Lock()
 	j.lines = append(j.lines, s)
 	if len(j.lines) > maxJobLines {
@@ -149,6 +158,9 @@ func (j *Job) Wait(ctx context.Context) (int, error) {
 	}
 }
 
+// ErrClosing means the server is shutting down.
+var ErrClosing = errors.New("the server is shutting down")
+
 // ErrBusy means the stack already has an action running.
 var ErrBusy = errors.New("another action is already running on this stack")
 
@@ -160,10 +172,15 @@ type Jobs struct {
 	running map[string]string // target -> job ID
 	keep    time.Duration
 	base    context.Context
+	wg      sync.WaitGroup
+	closing bool // set by Drain: nothing new starts
+
+	// Gate, when set, is asked before every job. An error refuses it.
+	Gate func() error
 }
 
 // NewJobs builds a registry. Jobs run under base, so cancelling it (server
-// shutdown) kills running compose processes.
+// shutdown) stops running compose processes.
 func NewJobs(base context.Context) *Jobs {
 	return &Jobs{byID: map[string]*Job{}, running: map[string]string{}, keep: time.Hour, base: base}
 }
@@ -182,9 +199,49 @@ func (js *Jobs) Running(target string) *Job {
 	return js.byID[js.running[target]]
 }
 
+// Active lists the targets that have a job running, sorted.
+func (js *Jobs) Active() []string {
+	js.mu.Lock()
+	defer js.mu.Unlock()
+	var out []string
+	for t := range js.running {
+		out = append(out, t)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Drain waits until every job has finished and logged its result, or ctx
+// ends. Server shutdown calls it before the database closes.
+func (js *Jobs) Drain(ctx context.Context) error {
+	js.mu.Lock()
+	js.closing = true
+	js.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		js.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Start launches a job in the background.
 func (js *Jobs) Start(spec JobSpec) (*Job, error) {
+	if js.Gate != nil {
+		if err := js.Gate(); err != nil {
+			return nil, err
+		}
+	}
 	js.mu.Lock()
+	if js.closing {
+		js.mu.Unlock()
+		return nil, ErrClosing
+	}
 	if id, ok := js.running[spec.Target]; ok && id != "" {
 		js.mu.Unlock()
 		return nil, ErrBusy
@@ -199,12 +256,12 @@ func (js *Jobs) Start(spec JobSpec) (*Job, error) {
 	j := &Job{
 		ID: hex.EncodeToString(b), Target: spec.Target, Engine: spec.Engine, Label: spec.Label, Back: spec.Back,
 		Command: strings.Join(cmds, "\n"), Started: time.Now(), changed: make(chan struct{}),
+		scrub: spec.Scrub,
 	}
 	js.byID[j.ID] = j
 	js.running[spec.Target] = j.ID
+	js.wg.Go(func() { js.run(j, spec) })
 	js.mu.Unlock()
-
-	go js.run(j, spec)
 	return j, nil
 }
 
@@ -298,20 +355,25 @@ func runStep(j *Job, c *exec.Cmd) int {
 	return -1
 }
 
+// maxLine is where a line that never ends gets cut. The rest follows as
+// the next line. Giving up instead would close the pipe, and the command
+// on the other end dies the next time it writes.
+const maxLine = 1 << 20
+
 // ReadLines splits a stream on \n and \r and calls emit per non-empty line.
 func ReadLines(r io.Reader, emit func(string)) { readLines(r, emit) }
 
 // readLines splits on \n and \r so progress redraws become separate lines.
 func readLines(r io.Reader, emit func(string)) {
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	sc.Buffer(make([]byte, 64*1024), maxLine)
 	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
 		for i, b := range data {
 			if b == '\n' || b == '\r' {
 				return i + 1, data[:i], nil
 			}
 		}
-		if atEOF && len(data) > 0 {
+		if len(data) >= maxLine || atEOF && len(data) > 0 {
 			return len(data), data, nil
 		}
 		return 0, nil, nil

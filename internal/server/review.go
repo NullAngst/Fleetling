@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"github.com/NullAngst/Fleetling/internal/compose"
@@ -86,6 +87,17 @@ func (s *Server) recordBaseline(ctx context.Context, dir, source string, wrote m
 	return s.record(ctx, dir, source, wrote, false)
 }
 
+// recordNewStack records a stack Fleetling just made in a folder that
+// wasn't one. A stack of the same name may have been here before and been
+// deleted by hand, so its approved files and update schedule are still in
+// the database. They belong to that stack, not this one.
+func (s *Server) recordNewStack(ctx context.Context, dir, source string, wrote map[string][]byte) error {
+	if err := s.store.DeleteSchedule(context.WithoutCancel(ctx), filepath.Base(dir)); err != nil {
+		return err
+	}
+	return s.record(ctx, dir, source, wrote, false)
+}
+
 // recordWrites updates a stack's approved snapshot after Fleetling wrote
 // files into its folder. wrote maps each file, named the way the snapshot
 // names it (relative to the stack folder), to the exact bytes Fleetling
@@ -95,14 +107,21 @@ func (s *Server) recordBaseline(ctx context.Context, dir, source string, wrote m
 // a container that rewrites one a moment after Fleetling did still shows
 // up as drift. Every other file keeps the state it was last approved in:
 // re-reading the whole folder here would quietly approve anything that
-// changed while a job ran, which is exactly what drift review is for. A
-// file the old record never had, like an env_file a freshly saved compose
-// file names for the first time, is recorded as it is now.
+// changed while a job ran, which is exactly what drift review is for.
+//
+// Which files the record covers only changes when the compose file itself
+// was saved: an env_file it names for the first time is recorded as it is
+// now. Otherwise a file the old record doesn't have, like one dropped into
+// a build context during the first deploy, didn't come from Fleetling and
+// stays flagged.
 func (s *Server) recordWrites(ctx context.Context, dir, source string, wrote map[string][]byte) error {
 	return s.record(ctx, dir, source, wrote, true)
 }
 
 func (s *Server) record(ctx context.Context, dir, source string, wrote map[string][]byte, keepApproved bool) error {
+	// The files are on disk already. A browser that goes away now must not
+	// leave them unrecorded, which would flag Fleetling's own write.
+	ctx = context.WithoutCancel(ctx)
 	f, ok := compose.ReadFolder(dir)
 	if !ok {
 		return fmt.Errorf("%s is not a stack folder", dir)
@@ -120,6 +139,9 @@ func (s *Server) record(ctx context.Context, dir, source string, wrote map[strin
 		if ok {
 			var old compose.Snapshot
 			if json.Unmarshal([]byte(b.Snapshot), &old) == nil {
+				if _, saved := wrote[f.ComposeFile]; !saved {
+					return s.saveSnapshot(ctx, f.Name, source, withWrites(old, cur, wrote))
+				}
 				for _, fs := range old.Files {
 					approved[fs.Path] = fs
 				}
@@ -136,6 +158,32 @@ func (s *Server) record(ctx context.Context, dir, source string, wrote map[strin
 		}
 	}
 	return s.saveSnapshot(ctx, f.Name, source, cur)
+}
+
+// withWrites is the approved snapshot with the written files put in: over
+// their old state, or added when the folder's snapshot covers them.
+// Nothing else is added or dropped.
+func withWrites(old, cur compose.Snapshot, wrote map[string][]byte) compose.Snapshot {
+	out := compose.Snapshot{BuildPartial: cur.BuildPartial}
+	had := map[string]bool{}
+	put := func(fs compose.FileState) {
+		if data, ok := wrote[fs.Path]; ok {
+			path := fs.Path
+			fs = compose.StateOf(data)
+			fs.Path = path
+		}
+		out.Files = append(out.Files, fs)
+	}
+	for _, fs := range old.Files {
+		had[fs.Path] = true
+		put(fs)
+	}
+	for _, fs := range cur.Files {
+		if _, ok := wrote[fs.Path]; ok && !had[fs.Path] {
+			put(fs)
+		}
+	}
+	return out
 }
 
 func (s *Server) saveSnapshot(ctx context.Context, folder, source string, snap compose.Snapshot) error {

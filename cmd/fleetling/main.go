@@ -9,7 +9,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"errors"
+	"crypto/x509"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -149,6 +149,13 @@ func serve() error {
 			CertFile: os.Getenv("FLEETLING_TLS_CERT"),
 			KeyFile:  os.Getenv("FLEETLING_TLS_KEY"),
 			Hosts:    strings.Split(os.Getenv("FLEETLING_TLS_HOSTS"), ","),
+			Renewed: func(leaf *x509.Certificate, err error) {
+				if err != nil {
+					log.Error("could not renew the self-signed certificate; trying again in an hour", "err", err)
+					return
+				}
+				log.Info("renewed the self-signed certificate", "sha256", certs.Fingerprint(leaf), "expires", leaf.NotAfter.Format("2006-01-02"))
+			},
 		})
 		if err != nil {
 			return err
@@ -183,18 +190,38 @@ func serve() error {
 	case <-ctx.Done():
 	}
 	log.Info("shutting down")
-	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Docker kills the container 10 seconds after asking it to stop.
+	shutCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	if err := hs.Shutdown(shutCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+	if err := hs.Shutdown(shutCtx); err != nil {
+		log.Warn("some requests were cut off", "err", err)
+	}
+	// Running actions got their stop signal when ctx ended. Their result
+	// has to reach the action log before the database closes.
+	if err := srv.Drain(shutCtx); err != nil {
+		log.Warn("some actions were cut off", "err", err)
 	}
 	return nil
+}
+
+// healthAddr is where this process answers. FLEETLING_ADDR can name one
+// address, 192.168.1.10:8420 for example, and then nothing listens on
+// loopback.
+func healthAddr(listen string) (string, error) {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return "", err
+	}
+	if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port), nil
 }
 
 // healthcheck is what the image's HEALTHCHECK runs, so the image needs no
 // curl or wget.
 func healthcheck() int {
-	_, port, err := net.SplitHostPort(listenAddr())
+	addr, err := healthAddr(listenAddr())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -202,12 +229,12 @@ func healthcheck() int {
 	scheme := "http"
 	c := http.Client{Timeout: 3 * time.Second}
 	if tlsEnabled() {
-		// Our own process on loopback: the certificate is self-signed, and
+		// Our own process on this machine: the certificate is self-signed, and
 		// there is nothing to verify it against.
 		scheme = "https"
 		c.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec
 	}
-	resp, err := c.Get(scheme + "://127.0.0.1:" + port + "/healthz")
+	resp, err := c.Get(scheme + "://" + addr + "/healthz")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,40 @@ import (
 	"github.com/BurntSushi/toml"
 	"go.yaml.in/yaml/v3"
 )
+
+// openFile opens a file for reading without ever waiting on it. Opening a
+// named pipe normally blocks until something writes to it, so a container
+// that swaps its .env for a pipe could hang every page that reads the
+// folder. O_NONBLOCK does nothing to a regular file.
+func openFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+}
+
+// ReadFile reads a file out of a stack folder, following symlinks. Only
+// regular files up to maxReadSize: a container that can write the folder
+// decides what is in it.
+func ReadFile(path string) ([]byte, error) {
+	fh, err := openFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer fh.Close()
+	fi, err := fh.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	b, err := io.ReadAll(io.LimitReader(fh, maxReadSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxReadSize {
+		return nil, fmt.Errorf("%s is larger than %d bytes", filepath.Base(path), maxReadSize)
+	}
+	return b, nil
+}
 
 // Owner is a uid/gid pair. Files written into an existing folder take the
 // folder's owner, so /opt/jellyfin stays owned by whoever owned it.
@@ -95,31 +130,23 @@ func WriteMeta(dir string, m *Meta, owner Owner) ([]byte, error) {
 // lets the container read .env and edit compose.yaml. It returns the
 // offending service names.
 func FolderBindMounts(composeText []byte, dir string) []string {
-	var doc struct {
-		Services map[string]struct {
-			Volumes []yaml.Node `yaml:"volumes"`
-		} `yaml:"services"`
-	}
-	if yaml.Unmarshal(composeText, &doc) != nil {
+	root, err := YAMLRoot(composeText)
+	if err != nil {
 		return nil
 	}
 	dir = filepath.Clean(dir)
 	var out []string
-	for name, svc := range doc.Services {
-		for _, v := range svc.Volumes {
+	for _, svc := range Pairs(MapValue(root, "services")) {
+		for _, v := range Items(MapValue(svc.Value, "volumes")) {
 			var src string
 			switch v.Kind {
 			case yaml.ScalarNode:
 				src, _, _ = strings.Cut(v.Value, ":")
 			case yaml.MappingNode:
-				var long struct {
-					Type   string `yaml:"type"`
-					Source string `yaml:"source"`
-				}
-				if v.Decode(&long) != nil || long.Type != "bind" {
+				if Scalar(MapValue(v, "type")) != "bind" {
 					continue
 				}
-				src = long.Source
+				src = Scalar(MapValue(v, "source"))
 			}
 			if src == "" || strings.Contains(src, "$") {
 				continue
@@ -131,7 +158,7 @@ func FolderBindMounts(composeText []byte, dir string) []string {
 				src = filepath.Join(dir, src)
 			}
 			if filepath.Clean(src) == dir {
-				out = append(out, name)
+				out = append(out, svc.Key)
 				break
 			}
 		}

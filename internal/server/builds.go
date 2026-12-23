@@ -249,22 +249,16 @@ func (s *Server) startBuild(ctx context.Context, st store.Settings, r resolved, 
 	if err != nil {
 		return nil, err
 	}
-	scrub := func(lines []string) []string {
-		if r.Secret == "" {
-			return lines
-		}
-		out := make([]string, len(lines))
-		for i, l := range lines {
-			out[i] = strings.ReplaceAll(l, r.Secret, "***")
-		}
-		return out
+	var scrub func(string) string
+	if r.Secret != "" {
+		scrub = func(line string) string { return strings.ReplaceAll(line, r.Secret, "***") }
 	}
 	job, err := s.jobs.Start(compose.JobSpec{
 		Target: key, Engine: r.Spec.Slot, Label: "Build " + strings.Join(r.Spec.Tags, ", "), Back: "/builds",
-		Steps: []compose.Step{{Cmd: cmd, Show: r.Shown}},
+		Steps: []compose.Step{{Cmd: cmd, Show: r.Shown}}, Scrub: scrub,
 		Done: func(j *compose.Job) {
 			_, exit, fin := j.Result()
-			if err := s.store.FinishAction(context.Background(), id, fin, exit, strings.Join(scrub(j.Tail(200)), "\n")); err != nil {
+			if err := s.store.FinishAction(context.Background(), id, fin, exit, strings.Join(j.Tail(200), "\n")); err != nil {
 				s.log.Error("action log", "err", err)
 			}
 		},

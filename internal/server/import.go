@@ -320,7 +320,7 @@ func (s *Server) importOffline(w http.ResponseWriter, r *http.Request) {
 		c := &importCandidate{Key: "o" + id, Name: "compose/" + id}
 		x.cands = append(x.cands, c)
 		for _, n := range []string{"docker-compose.yml", "docker-compose.yaml", "compose.yaml", "compose.yml"} {
-			if b, err := os.ReadFile(filepath.Join(dir, n)); err == nil {
+			if b, err := compose.ReadFile(filepath.Join(dir, n)); err == nil {
 				c.Compose = string(b)
 				break
 			}
@@ -338,7 +338,7 @@ func (s *Server) importOffline(w http.ResponseWriter, r *http.Request) {
 		c.Name = project
 		pid, _ := strconv.Atoi(id)
 		c.PortainerID = pid
-		if b, err := os.ReadFile(filepath.Join(dir, "stack.env")); err == nil {
+		if b, err := compose.ReadFile(filepath.Join(dir, "stack.env")); err == nil {
 			if vars, err := compose.ParseEnv(bytes.NewReader(b)); err == nil {
 				for _, v := range vars {
 					c.Env = append(c.Env, portainer.Pair{Name: v.Key, Value: v.Value})
@@ -515,7 +515,7 @@ func (s *Server) importApply(w http.ResponseWriter, r *http.Request) {
 		newFolder := errors.Is(statErr, os.ErrNotExist)
 		wrote, err := s.writeImport(dir, j.c, j.text, j.env)
 		if err == nil {
-			err = s.recordWrites(ctx, dir, "import", wrote)
+			err = s.recordNewStack(ctx, dir, "import", wrote)
 		}
 		if err == nil {
 			// So the move can be undone: see trial.go.
@@ -576,9 +576,16 @@ func (s *Server) importApply(w http.ResponseWriter, r *http.Request) {
 // count as a stack, and the next try would refuse to touch it.
 func (s *Server) writeImport(dir string, c *importCandidate, text string, env []portainer.Pair) (map[string][]byte, error) {
 	envText, _ := portainer.EnvText(env)
+	// The folder can hold an app's data already, its own .env included.
+	var makes []string
 	if c.StackEnv {
-		if _, err := os.Lstat(filepath.Join(dir, ".env")); err == nil {
-			return nil, errors.New(".env already exists in the folder; move it aside and import again")
+		makes = []string{".env", "stack.env"}
+	} else if envText != "" {
+		makes = []string{".env"}
+	}
+	for _, name := range makes {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return nil, errors.New(name + " already exists in the folder; move it aside and import again")
 		}
 	}
 	now := time.Now().UTC().Truncate(time.Second)

@@ -106,7 +106,7 @@ Every couple of months, skim the release notes of the things Fleetling leans on 
 
 ## 7. TLS
 
-The certificate renews itself 30 days before it expires and logs the new fingerprint. After a renewal, your browser warns once again.
+The certificate renews itself 30 days before it expires and logs the new fingerprint. If it can't write the new one, it logs that and tries again an hour later. After a renewal, your browser warns once again.
 
 1. Check the current fingerprint: `docker logs fleetling 2>&1 | grep sha256= | tail -n 1`
 2. Compare it with what the browser shows (click the warning's details, or the padlock).
@@ -128,7 +128,7 @@ The helper rolls back on its own when the new version doesn't come up healthy. I
 1. Find the previous image. Every update keeps it as `fleetling:fleetling-previous`; `docker images fleetling` lists it next to `fleetling:local`.
 2. Put it back under the name the compose file uses: `docker tag fleetling:fleetling-previous fleetling:local`
 3. Recreate from it without building: `cd /opt/fleetling && docker compose up -d --no-build`
-4. Open the Action log and filter on the stack, and read `changes.md` for what the update changed.
+4. Open the Action log and filter on the stack, and read `CHANGELOG.md` for what the update changed.
 
 ## 10. Making a release, when you want one
 

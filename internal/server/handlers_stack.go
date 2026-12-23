@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -125,12 +124,12 @@ func (s *Server) stackPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if f.ComposeFile != "" {
-		if b, err := os.ReadFile(filepath.Join(f.Dir, f.ComposeFile)); err == nil {
+		if b, err := compose.ReadFile(filepath.Join(f.Dir, f.ComposeFile)); err == nil {
 			d.Compose = string(b)
 			d.FolderMounted = compose.FolderBindMounts(b, f.Dir)
 		}
 	}
-	if b, err := os.ReadFile(filepath.Join(f.Dir, ".env")); err == nil {
+	if b, err := compose.ReadFile(filepath.Join(f.Dir, ".env")); err == nil {
 		d.HasEnv = true
 		d.Env = envLines(string(b))
 	}
@@ -195,8 +194,8 @@ func (s *Server) stackPage(w http.ResponseWriter, r *http.Request) {
 
 	if j := s.jobs.Running(f.Name); j != nil {
 		d.JobID = j.ID
-	} else if id := r.URL.Query().Get("job"); id != "" && s.jobs.Get(id) != nil && s.jobs.Get(id).Target == f.Name {
-		d.JobID = id
+	} else if j := s.jobs.Get(r.URL.Query().Get("job")); j != nil && j.Target == f.Name {
+		d.JobID = j.ID
 	}
 	d.Recent, _ = s.store.ListActions(ctx, f.Name, 10, 0)
 	if d.Tab == "updates" && f.Meta != nil {

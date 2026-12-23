@@ -413,7 +413,7 @@ func (s *Server) networkDisconnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctr := r.PostFormValue("container")
-	if s.isSelfContainer(ctr) {
+	if s.isSelfNamed(r.Context(), slot, ctr) {
 		http.Error(w, "refusing to disconnect Fleetling's own container", http.StatusConflict)
 		return
 	}

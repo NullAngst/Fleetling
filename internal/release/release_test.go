@@ -79,3 +79,39 @@ func TestUnreachable(t *testing.T) {
 		t.Fatal("a failed check should still be cached, so the page doesn't retry on every load")
 	}
 }
+
+// A failed check is tried again after minutes, not hours.
+func TestFailureIsRetriedSoon(t *testing.T) {
+	c, _ := fakeGitHub(t, true)
+	raw, now := c.Raw, time.Unix(2_000_000_000, 0)
+	c.Raw = "http://127.0.0.1:1"
+	if st := c.Check(context.Background(), false, now); len(st.Errs) != 1 {
+		t.Fatalf("errors %v, want one", st.Errs)
+	}
+	c.Raw = raw
+	if st := c.Check(context.Background(), false, now.Add(errTTL-time.Second)); len(st.Errs) != 1 {
+		t.Error("asked again right away")
+	}
+	if st := c.Check(context.Background(), false, now.Add(errTTL+time.Second)); len(st.Errs) != 0 || st.MainVersion != "1.3.0" {
+		t.Errorf("after %s: %+v", errTTL, st)
+	}
+}
+
+// A browser that leaves halfway doesn't replace a good result with errors.
+func TestCancelledCheckKeepsTheLastResult(t *testing.T) {
+	c, _ := fakeGitHub(t, true)
+	now := time.Unix(2_000_000_000, 0)
+	c.Check(context.Background(), false, now)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	leave := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		cancel()
+		<-r.Context().Done()
+	}))
+	defer leave.Close()
+	c.Raw = leave.URL
+	c.Check(ctx, true, now.Add(time.Minute))
+	if st, ok := c.Cached(); !ok || len(st.Errs) != 0 || st.MainVersion != "1.3.0" {
+		t.Errorf("cached now: %+v", st)
+	}
+}

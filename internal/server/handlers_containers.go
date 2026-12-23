@@ -125,6 +125,21 @@ func (s *Server) isSelfContainer(id string) bool {
 	return false
 }
 
+// isSelfNamed is isSelfContainer for a container given by name or ID, the
+// way the networks page lists them.
+func (s *Server) isSelfNamed(ctx context.Context, slot, nameOrID string) bool {
+	if !s.inContainer() {
+		return false
+	}
+	if e, _, err := s.engineFor(ctx, slot); err == nil {
+		defer e.Close()
+		if d, err := e.Inspect(ctx, nameOrID); err == nil {
+			return s.isSelfContainer(d.ID)
+		}
+	}
+	return s.isSelfContainer(nameOrID)
+}
+
 func (s *Server) containerPage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	slot := r.PathValue("slot")
@@ -375,7 +390,15 @@ func (s *Server) stackLogsSocket(w http.ResponseWriter, r *http.Request) {
 	if _, err := strconv.Atoi(tail); err != nil && tail != "all" {
 		tail = "100"
 	}
+	since, err := engine.ParseSince(r.URL.Query().Get("since"), s.now())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	args := []string{"logs", "--tail", tail}
+	if since != "" {
+		args = append(args, "--since", since)
+	}
 	if r.URL.Query().Get("follow") == "1" {
 		args = append(args, "-f")
 	}
@@ -387,7 +410,8 @@ func (s *Server) stackLogsSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.CloseNow()
-	ctx = c.CloseRead(ctx)
+	ctx, cancel := context.WithCancel(c.CloseRead(ctx))
+	defer cancel()
 
 	cmd := s.runner.Command(ctx, t, args...)
 	pipe, err := cmd.StdoutPipe()
@@ -410,6 +434,10 @@ func (s *Server) stackLogsSocket(w http.ResponseWriter, r *http.Request) {
 		close(ch)
 	}()
 	if streamLines(ctx, c, ch) != nil {
+		// The browser left. Stop the command and wait for it: one that is
+		// never waited for stays behind as a zombie.
+		cancel()
+		cmd.Wait()
 		return
 	}
 	msg := logMessage{Done: true}

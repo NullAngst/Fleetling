@@ -252,3 +252,40 @@ func TestScheduledSelfUpdateUsesHelper(t *testing.T) {
 		t.Errorf("self update not through the helper:\n%s", log)
 	}
 }
+
+// An update starts what ran before it and nothing else.
+func TestUpdateKeepsAStoppedServiceStopped(t *testing.T) {
+	h := newHarness(t)
+	b := h.browser()
+	h.setUp(b)
+	dir := updateStack(t, h, "app", "web:latest")
+	os.WriteFile(filepath.Join(dir, ".fake-config.json"), []byte(`{"services":{"web":{"image":"web:latest"},"db":{"image":"db:latest"},"debug":{"image":"debug:latest"}}}`), 0o644)
+	fe := h.engines[store.DefaultDockerHost]
+	fe.project = []engine.ProjectContainer{
+		{Name: "app-web-1", Service: "web", ImageID: "sha256:old", Running: true},
+		{Name: "app-db-1", Service: "db", ImageID: "sha256:db", Running: true},
+		{Name: "app-debug-1", Service: "debug", ImageID: "sha256:debug", Running: false},
+	}
+	fe.images = map[string]engine.ImageInfo{"web:latest": {ID: "sha256:new"}, "db:latest": {ID: "sha256:db"}, "debug:latest": {ID: "sha256:debug"}}
+	w := b.do("POST", "/stacks/app/update-now", url.Values{"csrf": {b.token("/stacks/app")}}, nil)
+	if exit := waitJob(t, h, w.Header().Get("Location")); exit != 0 {
+		t.Fatalf("exit %d", exit)
+	}
+	if log, _ := os.ReadFile(h.dockerLog); !strings.Contains(string(log), " up -d db web\n") {
+		t.Errorf("up should name the running services only:\n%s", log)
+	}
+}
+
+// Targets like image/x and volume/x have no stack page to link to.
+func TestActionLogLinksOnlyStacks(t *testing.T) {
+	h := newHarness(t)
+	b := h.browser()
+	h.setUp(b)
+	for _, target := range []string{"app", "image/nginx", "network/lan", "volume/data", "images", "volumes", "container/x", "build/x"} {
+		h.s.logFileAction(context.Background(), target, "docker", "test", nil)
+	}
+	page := b.do("GET", "/actions", nil, nil).Body.String()
+	if !strings.Contains(page, `href="/stacks/app"`) || strings.Count(page, `href="/stacks/`) != 1 {
+		t.Errorf("want one stack link, to app:\n%s", page)
+	}
+}

@@ -1,6 +1,7 @@
 package compose
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -32,62 +33,79 @@ const (
 	maxContextBytes = 256 << 20 // hashed per snapshot; cached hashes don't count
 )
 
-// buildContext is one local build: its context folder and Dockerfile.
+// buildContext is one local folder a build reads.
 type buildContext struct {
 	Dir        string // absolute
-	Dockerfile string // absolute
+	Dockerfile string // absolute, empty for an additional context
 }
 
-// localBuilds reads every local build context out of a compose file.
-// Remote contexts (git URLs) and anything a variable hides are skipped.
+// localBuilds reads every local build context out of a compose file,
+// additional_contexts included. Remote contexts (git URLs, images, other
+// services) and anything a variable hides are skipped.
 func localBuilds(composeText []byte, dir string) []buildContext {
-	var doc yaml.Node
-	if yaml.Unmarshal(composeText, &doc) != nil || len(doc.Content) == 0 {
+	root, err := YAMLRoot(composeText)
+	if err != nil {
 		return nil
 	}
-	svcs := mapValue(doc.Content[0], "services")
-	if svcs == nil || svcs.Kind != yaml.MappingNode {
-		return nil
+	abs := func(base, p string) string {
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(base, p)
+		}
+		return filepath.Clean(p)
 	}
 	var out []buildContext
-	for i := 1; i < len(svcs.Content); i += 2 {
-		b := mapValue(svcs.Content[i], "build")
-		var ctx, df string
-		switch {
-		case b == nil:
+	add := func(bc buildContext) {
+		if !slices.Contains(out, bc) {
+			out = append(out, bc)
+		}
+	}
+	for _, svc := range Pairs(MapValue(root, "services")) {
+		b := MapValue(svc.Value, "build")
+		if b == nil {
 			continue
-		case b.Kind == yaml.ScalarNode:
-			ctx = b.Value
-		case b.Kind == yaml.MappingNode:
-			if c := mapValue(b, "context"); c != nil {
-				ctx = c.Value
-			} else {
-				ctx = "."
+		}
+		ctx, df := Scalar(b), "Dockerfile"
+		if b.Kind == yaml.MappingNode {
+			ctx = "."
+			if c := MapValue(b, "context"); c != nil {
+				ctx = Scalar(c)
 			}
-			if d := mapValue(b, "dockerfile"); d != nil {
-				df = d.Value
+			// dockerfile_inline: the Dockerfile is in the compose file itself.
+			if d := Scalar(MapValue(b, "dockerfile")); d != "" && MapValue(b, "dockerfile_inline") == nil {
+				df = d
 			}
-			if mapValue(b, "dockerfile_inline") != nil {
-				df = "" // inline: the Dockerfile is the compose file itself
+			for _, p := range additionalContexts(b) {
+				if !strings.Contains(p, "$") {
+					add(buildContext{Dir: abs(dir, p)})
+				}
 			}
 		}
 		if ctx == "" || isRemoteContext(ctx) || strings.Contains(ctx+df, "$") {
 			continue
 		}
-		if !filepath.IsAbs(ctx) {
-			ctx = filepath.Join(dir, ctx)
-		}
-		ctx = filepath.Clean(ctx)
-		bc := buildContext{Dir: ctx, Dockerfile: filepath.Join(ctx, "Dockerfile")}
-		if df != "" {
-			if filepath.IsAbs(df) {
-				bc.Dockerfile = filepath.Clean(df)
-			} else {
-				bc.Dockerfile = filepath.Join(ctx, df)
-			}
-		}
-		if !slices.Contains(out, bc) {
-			out = append(out, bc)
+		ctx = abs(dir, ctx)
+		add(buildContext{Dir: ctx, Dockerfile: abs(ctx, df)})
+	}
+	return out
+}
+
+// additionalContexts lists the folders under a build's
+// additional_contexts, written as a mapping or as name=value lines. Images,
+// other services and URLs aren't folders.
+func additionalContexts(build *yaml.Node) []string {
+	n := MapValue(build, "additional_contexts")
+	var vals []string
+	for _, p := range Pairs(n) {
+		vals = append(vals, Scalar(p.Value))
+	}
+	for _, it := range Items(n) {
+		_, v, _ := strings.Cut(Scalar(it), "=")
+		vals = append(vals, v)
+	}
+	var out []string
+	for _, v := range vals {
+		if v != "" && !isRemoteContext(v) && !strings.Contains(v, "://") && !strings.HasPrefix(v, "service:") {
+			out = append(out, v)
 		}
 	}
 	return out
@@ -95,16 +113,12 @@ func localBuilds(composeText []byte, dir string) []buildContext {
 
 // HasBuild reports whether any service in the compose file has build:.
 func HasBuild(composeText []byte) bool {
-	var doc yaml.Node
-	if yaml.Unmarshal(composeText, &doc) != nil || len(doc.Content) == 0 {
+	root, err := YAMLRoot(composeText)
+	if err != nil {
 		return false
 	}
-	svcs := mapValue(doc.Content[0], "services")
-	if svcs == nil || svcs.Kind != yaml.MappingNode {
-		return false
-	}
-	for i := 1; i < len(svcs.Content); i += 2 {
-		if mapValue(svcs.Content[i], "build") != nil {
+	for _, svc := range Pairs(MapValue(root, "services")) {
+		if MapValue(svc.Value, "build") != nil {
 			return true
 		}
 	}
@@ -145,7 +159,7 @@ func contextFiles(composeText []byte, dir string) (files []FileState, partial bo
 	for _, bc := range builds {
 		// The Dockerfile is the recipe, so it is always recorded, content
 		// included, even under a bind mount.
-		if !seen[bc.Dockerfile] {
+		if bc.Dockerfile != "" && !seen[bc.Dockerfile] {
 			seen[bc.Dockerfile] = true
 			st, err := fileState(bc.Dockerfile)
 			if err != nil {
@@ -163,6 +177,9 @@ func contextFiles(composeText []byte, dir string) (files []FileState, partial bo
 			continue // missing context: Compose will say so at build time
 		}
 		walkErr := filepath.WalkDir(bc.Dir, func(p string, d fs.DirEntry, err error) error {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil // deleted while the walk ran
+			}
 			if err != nil {
 				return err
 			}
@@ -199,6 +216,9 @@ func contextFiles(composeText []byte, dir string) (files []FileState, partial bo
 				return filepath.SkipAll
 			}
 			st, n, err := hashOnlyState(p)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			if err != nil {
 				return err
 			}
@@ -220,16 +240,18 @@ func contextFiles(composeText []byte, dir string) (files []FileState, partial bo
 // ignoreMatcher reads <Dockerfile>.dockerignore if it exists, else the
 // context's .dockerignore, the same order BuildKit uses.
 func ignoreMatcher(bc buildContext) (*patternmatcher.PatternMatcher, error) {
+	if bc.Dockerfile == "" {
+		return nil, nil // an additional context; recording all of it is the safe side
+	}
 	for _, p := range []string{bc.Dockerfile + ".dockerignore", filepath.Join(bc.Dir, ".dockerignore")} {
-		f, err := os.Open(p)
+		b, err := ReadFile(p)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		patterns, err := ignorefile.ReadAll(f)
-		f.Close()
+		patterns, err := ignorefile.ReadAll(bytes.NewReader(b))
 		if err != nil {
 			return nil, err
 		}
@@ -285,7 +307,7 @@ func hashOnlyState(p string) (FileState, int64, error) {
 		st.SHA256 = c.(cachedHash).hash
 		return st, 0, nil
 	}
-	f, err := os.Open(p)
+	f, err := openFile(p)
 	if err != nil {
 		return FileState{}, 0, err
 	}

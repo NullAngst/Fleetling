@@ -32,7 +32,7 @@
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   {{if $d.Enabled}}
   <input type="hidden" name="check" value="off">
-  <span class="muted small">Fleetling asks GitHub for its newest version at most every 6 hours: three anonymous requests, nothing sent about this server but its address.</span>
+  <span class="muted small">Fleetling asks GitHub for its newest version at most every 6 hours, or 10 minutes after a failed try: three anonymous requests, nothing sent about this server but its address.</span>
   <button type="submit" class="link small">Stop checking GitHub</button>
   {{else}}
   <input type="hidden" name="check" value="on">

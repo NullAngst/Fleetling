@@ -69,7 +69,8 @@ jobs:
           # pr job drops these edits when DEPS_TOKEN can't push them.
           set -euo pipefail
           for f in .github/workflows/*.yml; do
-            grep -oE 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}' "$f" | sort -u | while read -r _ ref; do
+            # grep exits 1 on a workflow with no pinned action in it.
+            { grep -oE 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}' "$f" || true; } | sort -u | while read -r _ ref; do
               repo=${ref%@*}
               old=${ref#*@}
               tag=$(gh api "repos/$repo/releases/latest" --jq .tag_name) || { echo "::warning::could not read the latest release of $repo"; continue; }

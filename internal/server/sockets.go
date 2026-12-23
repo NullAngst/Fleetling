@@ -57,6 +57,11 @@ func (s *Server) trackSocket(r *http.Request, c *websocket.Conn) {
 	}
 	s.socks.m[c] = ls
 	s.socks.mu.Unlock()
+	// A log out between the check above and here closed every socket it
+	// could find, and this one wasn't on the list yet.
+	if _, ok := s.sessionID(r); !ok {
+		s.closeSockets(func(x liveSocket) bool { return x.session == ls.session })
+	}
 	// The request context ends when the handler returns, hijacked or not.
 	go func() {
 		<-r.Context().Done()

@@ -62,6 +62,43 @@ func TestRenewsBeforeExpiry(t *testing.T) {
 	}
 }
 
+// A certificate replaced while the server runs is reported, since the user
+// compares its fingerprint with what the browser shows. So is a failure,
+// once an hour and not on every connection.
+func TestRenewalIsReported(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "tls")
+	now := time.Now()
+	var got []string
+	res, err := Setup(Options{Dir: dir, Now: func() time.Time { return now }, Renewed: func(leaf *x509.Certificate, err error) {
+		if err != nil {
+			got = append(got, "failed")
+			return
+		}
+		got = append(got, Fingerprint(leaf))
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Config.GetCertificate(nil)
+	if len(got) != 0 {
+		t.Fatalf("reported a renewal that didn't happen: %v", got)
+	}
+	now = now.Add(validity)
+	os.Rename(dir, dir+".away")
+	res.Config.GetCertificate(nil)
+	res.Config.GetCertificate(nil)
+	if len(got) != 1 || got[0] != "failed" {
+		t.Fatalf("a renewal that can't be written: %v", got)
+	}
+	os.Rename(dir+".away", dir)
+	now = now.Add(time.Hour)
+	c, _ := res.Config.GetCertificate(nil)
+	res.Config.GetCertificate(nil)
+	if len(got) != 2 || got[1] != Fingerprint(c.Leaf) || got[1] == res.Fingerprint {
+		t.Errorf("reported %v, serving %s", got, Fingerprint(c.Leaf))
+	}
+}
+
 func TestServesTLS(t *testing.T) {
 	res, err := Setup(Options{Dir: t.TempDir()})
 	if err != nil {
