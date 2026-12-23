@@ -29,6 +29,9 @@ const Repo = "NullAngst/Fleetling"
 // TTL is how long one check is reused.
 const TTL = 6 * time.Hour
 
+// errTTL is how long a check that failed, all or part of it, is reused.
+const errTTL = 10 * time.Minute
+
 // Status is one check's result. Each part can fail on its own; Errs says
 // which, and the rest is still filled in.
 type Status struct {
@@ -41,6 +44,14 @@ type Status struct {
 	MainURL     string    // its page
 	ReleaseOK   bool      // the release request worked; Release "" then means there are none
 	Errs        []string
+}
+
+func (st Status) fresh(now time.Time) bool {
+	ttl := TTL
+	if len(st.Errs) > 0 {
+		ttl = errTTL
+	}
+	return now.Sub(st.Checked) < ttl
 }
 
 // Checker does the asking. The zero value isn't usable; use New.
@@ -75,7 +86,7 @@ func (c *Checker) Cached() (Status, bool) {
 // Check returns the cached result while it is fresh, and asks GitHub when
 // it isn't or force is set.
 func (c *Checker) Check(ctx context.Context, force bool, now time.Time) Status {
-	if st, ok := c.Cached(); ok && !force && now.Sub(st.Checked) < TTL {
+	if st, ok := c.Cached(); ok && !force && st.fresh(now) {
 		return st
 	}
 	select {
@@ -120,6 +131,10 @@ func (c *Checker) Check(ctx context.Context, force bool, now time.Time) Status {
 		st.Errs = append(st.Errs, "newest commit on main: "+err.Error())
 	} else {
 		st.MainCommit, st.MainURL, st.MainDate = short(commit.SHA), commit.HTMLURL, commit.Commit.Committer.Date
+	}
+	if len(st.Errs) > 0 && errors.Is(ctx.Err(), context.Canceled) {
+		// The browser left halfway. Keep what the last whole check said.
+		return st
 	}
 	c.mu.Lock()
 	c.last = st

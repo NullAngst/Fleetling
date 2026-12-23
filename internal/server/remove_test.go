@@ -72,7 +72,7 @@ func newRemoveYard(t *testing.T) *removeYard {
 	writeFile(t, y.path("other/compose.yaml"), "services:\n  o:\n    image: x\n    volumes:\n      - ../shared:/s\n")
 	writeFile(t, y.path("other/.fake-config.json"), fmt.Sprintf(`{"services":{"o":{"volumes":[{"type":"bind","source":%q}]}}}`, y.path("shared")))
 
-	fe.Add(&enginetest.Container{ID: appID, Name: "app-web-1", Image: "nginx:1", Running: true,
+	fe.Add(&enginetest.Container{ID: appID, Name: "app-web-1", Image: "nginx:1", Running: true, GoneFile: h.dockerLog + ".down",
 		Labels:  map[string]string{engine.LabelProject: "app", engine.LabelService: "web", engine.LabelWorkingDir: y.dir},
 		Mounts:  []enginetest.Mount{{Source: y.path("app-data"), Destination: "/data"}},
 		Volumes: []string{"app_data"}})
@@ -254,6 +254,46 @@ func TestRemoveStackRechecksAfterDown(t *testing.T) {
 	out := strings.Join(y.h.s.jobs.Get(jobRe.FindStringSubmatch(loc)[1]).Tail(20), "\n")
 	if !strings.Contains(out, "kept "+y.path("app-data")+": used by stack late") {
 		t.Errorf("output:\n%s", out)
+	}
+}
+
+// `down` leaves a container alone when its service is behind an inactive
+// profile, and still exits 0. Folders it mounts have to stay.
+func TestRemoveKeepsFoldersOfContainersDownLeft(t *testing.T) {
+	y := newRemoveYard(t)
+	y.fe.Add(&enginetest.Container{ID: strings.Repeat("c3", 32), Name: "app-backup-1", Image: "nginx:1", Running: true,
+		Labels: map[string]string{engine.LabelProject: "app", engine.LabelService: "backup", engine.LabelWorkingDir: y.dir},
+		Mounts: []enginetest.Mount{{Source: y.path("app-data"), Destination: "/data"}}})
+	w := y.b.do("POST", "/stacks/app/remove", withCSRF(y, url.Values{"confirm": {"app"}, "path": {y.path("app-data"), y.path("app/cache")}}), nil)
+	loc := w.Header().Get("Location")
+	if exit := waitJobPage(t, y.h, loc); exit != 1 {
+		t.Fatalf("exit %d, want 1", exit)
+	}
+	if !y.exists("app-data/db") {
+		t.Fatal("deleted a folder a running container still mounts")
+	}
+	if y.exists("app/cache") {
+		t.Error("a path nothing uses anymore was kept")
+	}
+	out := strings.Join(y.h.s.jobs.Get(jobRe.FindStringSubmatch(loc)[1]).Tail(20), "\n")
+	if !strings.Contains(out, "used by container app-backup-1") {
+		t.Errorf("output doesn't name the container:\n%s", out)
+	}
+}
+
+// Another stack's compose file that isn't valid YAML right now could name
+// any path, so nothing can be deleted until it reads again.
+func TestRemoveBlockedByUnparseableStack(t *testing.T) {
+	y := newRemoveYard(t)
+	writeFile(t, y.path("other/compose.yaml"), "services:\n  o:\n\timage: x\n")
+	writeFile(t, y.path("other/.fake-config-fails"), "")
+	page := y.b.do("GET", "/stacks/app/remove", nil, nil).Body.String()
+	if !strings.Contains(page, "Folder deletion is off") || !strings.Contains(page, "other/compose.yaml") {
+		t.Fatal("a stack whose file can't be read didn't turn folder deletion off")
+	}
+	w := y.b.do("POST", "/stacks/app/remove", withCSRF(y, url.Values{"confirm": {"app"}, "path": {y.path("app-data")}}), nil)
+	if w.Code != http.StatusBadRequest || !y.exists("app-data/db") {
+		t.Errorf("remove went ahead: %d", w.Code)
 	}
 }
 

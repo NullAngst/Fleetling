@@ -184,7 +184,7 @@ func (s *Server) planTrial(ctx context.Context, st store.Settings, t *portainerT
 			if err != nil {
 				continue // already gone
 			}
-			b, err := os.ReadFile(path)
+			b, err := compose.ReadFile(path)
 			if err != nil || !fi.Mode().IsRegular() || sha(b) != ts.Files[name] {
 				p.Keep = append(p.Keep, name)
 				if name == "compose.yaml" && err == nil {
@@ -290,6 +290,11 @@ func (s *Server) trialPortainer(ctx context.Context, t *portainerTrial) (portain
 	defer e.Close()
 	d, err := e.Inspect(ctx, id)
 	if err != nil {
+		// Only gone when the engine says so. An engine that is restarting
+		// or too slow must not end the trial with Portainer still there.
+		if there, xerr := e.Exists(ctx, id); there || xerr != nil {
+			return portainerBox{Name: t.Name, Image: t.Image, Err: err.Error()}, ""
+		}
 		return portainerBox{Name: t.Name, Image: t.Image}, "gone"
 	}
 	state := "stopped"

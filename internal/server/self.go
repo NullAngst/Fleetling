@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/NullAngst/Fleetling/internal/compose"
@@ -32,6 +33,41 @@ var selfDisabled = []struct{ Key, Label, Reason string }{
 
 // errHelperBusy means a helper container already exists.
 var errHelperBusy = errors.New("an update helper is already running (container " + updater.HelperName + "). Wait for it to finish; if it is stuck, check `docker logs " + updater.HelperName + "` and remove it with `docker rm -f " + updater.HelperName + "`")
+
+// helperWatch remembers the endpoint of a helper this process started.
+type helperWatch struct {
+	mu   sync.Mutex
+	host string
+}
+
+// helperGate refuses new jobs while the helper is at work. It is about to
+// replace this container, and a compose command running in here dies with
+// it, possibly with a stack's old containers gone and its new ones not
+// made yet. A helper that failed is gone and Fleetling still here, so the
+// engine is asked each time. It also waits for a helper that is being
+// started right now.
+func (s *Server) helperGate() error {
+	s.helper.mu.Lock()
+	defer s.helper.mu.Unlock()
+	if s.helper.host == "" {
+		return nil
+	}
+	e, err := s.newEngine(s.helper.host)
+	if err != nil {
+		return nil
+	}
+	defer e.Close()
+	ctx, cancel := context.WithTimeout(s.base, 5*time.Second)
+	defer cancel()
+	there, err := e.Exists(ctx, updater.HelperName)
+	switch {
+	case there:
+		return errors.New("the update helper is about to replace Fleetling, which would cut this off halfway. Try again once it's back")
+	case err == nil:
+		s.helper.host = ""
+	}
+	return nil
+}
 
 // selfHelperArgs is the full `docker run` argv that starts the helper. The
 // engine socket and the root are mounted at the same paths they have
@@ -113,6 +149,14 @@ func (s *Server) runSelfHelper(ctx context.Context, st store.Settings, f compose
 	if s.jobs.Running(f.Name) != nil {
 		return compose.ErrBusy
 	}
+	// Actions on other stacks run inside this container, so replacing it
+	// would kill them wherever they are. Holding the lock makes a new one
+	// wait in helperGate until the helper exists.
+	s.helper.mu.Lock()
+	defer s.helper.mu.Unlock()
+	if busy := s.jobs.Active(); len(busy) > 0 {
+		return fmt.Errorf("actions are still running (%s), and replacing Fleetling would cut them off halfway. Try again when they're done", strings.Join(busy, ", "))
+	}
 	if err := s.reviewedOrErr(ctx, f); err != nil {
 		return err
 	}
@@ -142,7 +186,9 @@ func (s *Server) runSelfHelper(ctx context.Context, st store.Settings, f compose
 	if err != nil {
 		return err
 	}
-	rctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	// Not cut off when the browser leaves: a half-made helper would block
+	// the next update until someone removed it by hand.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
 	defer cancel()
 	out, runErr := s.runner.Plain(rctx, t.Host, t.Podman, args[1:]...).CombinedOutput()
 	exit := 0
@@ -159,6 +205,7 @@ func (s *Server) runSelfHelper(ctx context.Context, st store.Settings, f compose
 	if runErr != nil {
 		return fmt.Errorf("starting the helper failed: %v %s", runErr, msg)
 	}
+	s.helper.host = hostFor(st, si.Slot)
 	s.log.Info("self "+mode+" helper started", "stack", f.Name)
 	return nil
 }

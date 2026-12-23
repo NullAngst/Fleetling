@@ -102,3 +102,55 @@ func TestChanges(t *testing.T) {
 		t.Errorf("removed include %+v", c)
 	}
 }
+
+// The common homelab pattern: shared settings in an x- block, merged into
+// each service. Its env_file and build context count like any other.
+func TestSnapshotFollowsAliases(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, text string) {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("compose.yaml", `x-common: &common
+  env_file: common.env
+x-build: &build
+  context: ./src
+  additional_contexts:
+    lib: ./lib
+services:
+  a:
+    <<: *common
+    build: *build
+`)
+	write("common.env", "A=1\n")
+	write("src/Dockerfile", "FROM scratch\n")
+	write("lib/lib.sh", "true\n")
+	f, _ := ReadFolder(dir)
+	before, err := TakeSnapshot(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !HasBuild([]byte("x: &b .\nservices:\n  a: {build: *b}\n")) {
+		t.Error("HasBuild missed an aliased build:")
+	}
+	for _, name := range []string{"common.env", "src/Dockerfile", "lib/lib.sh"} {
+		write(name, "changed\n")
+	}
+	after, err := TakeSnapshot(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, ch := range Changes(before, after) {
+		got = append(got, ch.Path)
+	}
+	if want := []string{"common.env", "lib/lib.sh", "src/Dockerfile"}; !slices.Equal(got, want) {
+		t.Errorf("changes seen %q, want %q", got, want)
+	}
+}

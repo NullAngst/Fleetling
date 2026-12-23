@@ -270,3 +270,70 @@ func TestStackLogsSocket(t *testing.T) {
 		t.Errorf("docker log:\n%s", log)
 	}
 }
+
+// The since box works for a stack's logs the way it does for a container's.
+func TestStackLogsSince(t *testing.T) {
+	h := newHarness(t)
+	b := h.browser()
+	h.setUp(b)
+	updateStack(t, h, "app", "x")
+	now := time.Unix(2_000_000_000, 0)
+	h.s.now = func() time.Time { return now }
+	b.cookies = map[string]*http.Cookie{}
+	w := b.do("POST", "/login", url.Values{"csrf": {b.token("/login")}, "password": {goodPassword}}, nil)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("login: %d", w.Code)
+	}
+	c, ctx := dial(t, h, b, "/stacks/app/logs/ws?tail=all&since=10m")
+	for {
+		_, data, err := c.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m logMessage
+		if json.Unmarshal(data, &m); m.Done {
+			break
+		}
+	}
+	if log, _ := os.ReadFile(h.dockerLog); !strings.Contains(string(log), "logs --tail all --since 1999999400") {
+		t.Errorf("docker log:\n%s", log)
+	}
+	if w := b.do("GET", "/stacks/app/logs/ws?since=yesterday", nil, nil); w.Code != http.StatusBadRequest {
+		t.Errorf("a since nobody can read: %d", w.Code)
+	}
+}
+
+// A browser that leaves ends its logs -f, and nothing of it stays behind,
+// not even a zombie.
+func TestStackLogsEndWithTheBrowser(t *testing.T) {
+	h := newHarness(t)
+	b := h.browser()
+	h.setUp(b)
+	updateStack(t, h, "app", "x")
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	t.Setenv("FAKE_LOGS_PID", pidFile)
+	c, ctx := dial(t, h, b, "/stacks/app/logs/ws?follow=1")
+	if _, _, err := c.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var proc string
+	for range 200 {
+		if pid, _ := os.ReadFile(pidFile); len(pid) > 1 {
+			proc = "/proc/" + strings.TrimSpace(string(pid))
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(proc + "/stat"); proc == "" || err != nil {
+		t.Fatalf("logs -f isn't running: %q %v", proc, err)
+	}
+	c.CloseNow()
+	for range 300 {
+		if _, err := os.Stat(proc); err != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	stat, _ := os.ReadFile(proc + "/stat")
+	t.Errorf("logs -f is still there: %s", stat)
+}

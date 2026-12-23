@@ -65,25 +65,27 @@ func contentHash(composeText, envText string, envExists bool) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// envPath is where .env text gets written. When .env is a symlink (the
-// Portainer importer links it to stack.env), the write goes to the target,
-// but only if the target is inside the stack folder.
-func envPath(dir string) (string, error) {
-	p := filepath.Join(dir, ".env")
+// writePath is where an edit of name gets written. When it is a symlink
+// (the Portainer importer links .env to stack.env, and some people link
+// compose.yaml to docker-compose.yml), the write goes to the target, but
+// only if the target is inside the stack folder. Writing to the link's own
+// path would replace the link with a file and leave the target as it was.
+func writePath(dir, name string) (string, error) {
+	p := filepath.Join(dir, name)
 	fi, err := os.Lstat(p)
 	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
 		return p, nil
 	}
 	real, err := filepath.EvalSymlinks(p)
 	if err != nil {
-		return "", fmt.Errorf(".env is a broken symlink: %w", err)
+		return "", fmt.Errorf("%s is a broken symlink: %w", name, err)
 	}
 	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return "", err
 	}
 	if filepath.Dir(real) != realDir {
-		return "", fmt.Errorf(".env links to %s, outside the stack folder; edit that file directly", real)
+		return "", fmt.Errorf("%s links to %s, outside the stack folder; edit that file directly", name, real)
 	}
 	return real, nil
 }
@@ -174,6 +176,10 @@ func (s *Server) newStackSubmit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		existed = true
+		if _, err := os.Lstat(filepath.Join(dir, ".env")); err == nil && d.Env != "" {
+			fail(dir + " already has a .env, and creating the stack would overwrite it. Leave the .env box empty to use the one that's there, or move it aside first")
+			return
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		fail(err.Error())
 		return
@@ -185,8 +191,12 @@ func (s *Server) newStackSubmit(w http.ResponseWriter, r *http.Request) {
 
 	t := compose.Target{Project: d.Project, Dir: dir, File: "compose.yaml", Host: normHost, Podman: d.Engine == compose.EnginePodman}
 	if r.PostFormValue("force") != "1" {
+		env := d.Env
+		if b, err := compose.ReadFile(filepath.Join(dir, ".env")); err == nil && env == "" {
+			env = string(b) // the .env already in the folder is what a deploy reads
+		}
 		vctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := s.runner.Validate(vctx, t, d.Compose, d.Env)
+		err := s.runner.Validate(vctx, t, d.Compose, env)
 		cancel()
 		if err != nil {
 			d.ValidationErr = err.Error()
@@ -197,7 +207,7 @@ func (s *Server) newStackSubmit(w http.ResponseWriter, r *http.Request) {
 
 	wrote, err := s.writeNewStack(dir, existed, d)
 	if err == nil {
-		err = s.recordWrites(ctx, dir, "create", wrote)
+		err = s.recordNewStack(ctx, dir, "create", wrote)
 	}
 	s.logFileAction(ctx, d.FolderName, d.Engine, "fleetling: create stack "+d.Project+" in "+dir, err)
 	if err != nil {
@@ -251,11 +261,11 @@ func (s *Server) writeNewStack(dir string, existed bool, d stackFormData) (map[s
 
 // readStackFiles returns the current compose and env text.
 func readStackFiles(f compose.Folder) (composeText, envText string, envExists bool, err error) {
-	b, err := os.ReadFile(filepath.Join(f.Dir, f.ComposeFile))
+	b, err := compose.ReadFile(filepath.Join(f.Dir, f.ComposeFile))
 	if err != nil {
 		return "", "", false, err
 	}
-	e, err := os.ReadFile(filepath.Join(f.Dir, ".env"))
+	e, err := compose.ReadFile(filepath.Join(f.Dir, ".env"))
 	if err == nil {
 		return string(b), string(e), true, nil
 	}
@@ -294,8 +304,8 @@ func (s *Server) editForm(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "stack_edit", p)
 }
 
-// editSubmit handles the three buttons on the edit flow: Review (show the
-// diff), Save, and Save and redeploy.
+// editSubmit handles the buttons on the edit flow: Review (show the diff),
+// Back to the editor, Save, and Save and redeploy.
 func (s *Server) editSubmit(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	st, err := s.store.LoadSettings(ctx, s.cfg.DefaultRoot)
@@ -329,6 +339,16 @@ func (s *Server) editSubmit(w http.ResponseWriter, r *http.Request) {
 		p := s.page(r, "Review "+f.Name, "stacks", d)
 		p.Error = msg
 		s.render(w, status, "stack_diff", p)
+	}
+
+	if step == "edit" {
+		// Back from the diff, with the text as typed. The hash stays the one
+		// from when the editor was first opened, so a change on disk since
+		// then is still caught.
+		p := s.page(r, "Edit "+f.Name, "stacks", d)
+		p.Editor = true
+		s.render(w, http.StatusOK, "stack_edit", p)
+		return
 	}
 
 	if d.Hash != contentHash(oldC, oldE, envExists) {
@@ -368,8 +388,11 @@ func (s *Server) editSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wrote, err := s.saveStackFiles(f, oldE, envExists, d.Compose, d.Env)
-	if err == nil {
-		err = s.recordWrites(ctx, f.Dir, "save", wrote)
+	if len(wrote) > 0 {
+		// Also when only the first file made it to disk: Fleetling wrote it.
+		if rerr := s.recordWrites(ctx, f.Dir, "save", wrote); err == nil {
+			err = rerr
+		}
 	}
 	s.logFileAction(ctx, f.Name, engineOf(f), "fleetling: save "+filepath.Join(f.Dir, f.ComposeFile)+" and .env", err)
 	if err != nil {
@@ -407,9 +430,18 @@ func engineOf(f compose.Folder) string {
 // saveStackFiles writes the compose file byte for byte, keeping its mode
 // and owner, and the env file at mode 600. An env file that never existed
 // is only created when there is something to put in it. It returns what
-// it wrote, by the name the approved snapshot uses.
+// it wrote, by the name the approved snapshot uses, on an error too.
 func (s *Server) saveStackFiles(f compose.Folder, oldEnv string, envExists bool, composeText, envText string) (map[string][]byte, error) {
-	cpath := filepath.Join(f.Dir, f.ComposeFile)
+	// Both paths first: a .env that can't be written must not leave a
+	// changed compose file behind.
+	cpath, err := writePath(f.Dir, f.ComposeFile)
+	if err != nil {
+		return nil, err
+	}
+	ep, err := writePath(f.Dir, ".env")
+	if err != nil {
+		return nil, err
+	}
 	mode := os.FileMode(0o644)
 	if fi, err := os.Stat(cpath); err == nil {
 		mode = fi.Mode().Perm()
@@ -421,16 +453,12 @@ func (s *Server) saveStackFiles(f compose.Folder, oldEnv string, envExists bool,
 	if !envExists && envText == "" || envExists && envText == oldEnv {
 		return wrote, nil
 	}
-	ep, err := envPath(f.Dir)
-	if err != nil {
-		return nil, err
-	}
 	owner := compose.OwnerOf(ep)
 	if !owner.Set {
 		owner = compose.OwnerOf(f.Dir)
 	}
 	if err := compose.WriteFileAtomic(ep, []byte(envText), 0o600, owner); err != nil {
-		return nil, err
+		return wrote, err
 	}
 	// The snapshot names the file .env either way. When .env links to a
 	// file next to it, that file may also be named by an env_file line.

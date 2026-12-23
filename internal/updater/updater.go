@@ -260,6 +260,10 @@ func run(ctx context.Context, cfg Config, log *logger) error {
 	// Roll back: the old image IDs go back under their names, then up -d
 	// without building, which recreates the containers from them.
 	log.printf("rolling back: %v", upErr)
+	// On its own time: a build slow enough to use up the run's limit must
+	// not leave Fleetling down with nothing putting it back.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+	defer cancel()
 	for _, s := range svcs {
 		id := old[s.Name]
 		if id == "" {

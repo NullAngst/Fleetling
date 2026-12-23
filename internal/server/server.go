@@ -114,6 +114,9 @@ type Server struct {
 	socks socketSet // live websockets, closed when their session ends
 
 	trialMu sync.Mutex // the Portainer trial record; see trial.go
+
+	helper  helperWatch // the update helper this process started, if any
+	selfDue string      // Fleetling's own folder, due for an update; only the scheduler touches it
 }
 
 var errNotInContainer = errors.New("not running in a container")
@@ -170,6 +173,7 @@ func New(ctx context.Context, cfg Config, st *store.Store) (*Server, error) {
 		s.setupToken = hex.EncodeToString(randomBytes(12))
 	}
 	s.listIfaces = s.hostInterfaces
+	s.jobs.Gate = s.helperGate
 	s.handler = s.routes()
 	go s.pruneLoop()
 	go s.releaseLoop()
@@ -179,6 +183,10 @@ func New(ctx context.Context, cfg Config, st *store.Store) (*Server, error) {
 	}
 	return s, nil
 }
+
+// Drain waits for running actions to stop and log their result. Call it
+// after the context given to New has ended and before closing the store.
+func (s *Server) Drain(ctx context.Context) error { return s.jobs.Drain(ctx) }
 
 // pruneLoop trims the action log to its retention once at startup and then
 // daily.

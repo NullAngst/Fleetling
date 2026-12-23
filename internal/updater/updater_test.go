@@ -118,6 +118,30 @@ func TestUpdateRollsBackWhenNeverHealthy(t *testing.T) {
 	}
 }
 
+// A build that eats the run's whole time limit leaves nothing for the
+// rollback, which is when it is needed most. It gets its own time.
+func TestRollbackOutlivesTheRun(t *testing.T) {
+	fx := setup(t, "starting")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fx.cfg.Timeout = 5 * time.Second
+	go func() {
+		for ctx.Err() == nil {
+			if b, _ := os.ReadFile(fx.log); strings.Contains(string(b), "Container fleetling  Started") {
+				cancel() // the limit is reached while waiting for healthy
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		fx.fe.Update(strings.Repeat("a", 64), func(c *enginetest.Container) { c.Health = "healthy" })
+	}()
+	if err := Run(ctx, fx.cfg); err == nil || !strings.Contains(err.Error(), "rolled back to the previous images") {
+		t.Fatalf("want a finished rollback, got %v", err)
+	}
+	if got := fx.calls(t); got[len(got)-1] != "compose up -d --no-build" {
+		t.Errorf("last command %q", got[len(got)-1])
+	}
+}
+
 func TestUpdateHealthyNoRollback(t *testing.T) {
 	fx := setup(t, "starting")
 	// Healthy a moment after up, the way a real health check flips.

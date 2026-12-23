@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,6 +62,23 @@ func TestIntegrationEngine(t *testing.T) {
 	}
 }
 
+// defaultRouteInterface names the interface the default route uses. Its
+// name depends on the machine: eth0, ens5, enp3s0.
+func defaultRouteInterface(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("/proc/net/route")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.Lines(string(b)) {
+		if f := strings.Fields(line); len(f) > 1 && f[1] == "00000000" {
+			return f[0]
+		}
+	}
+	t.Skip("no default route, so nothing to put a macvlan on; set FLEETLING_IT_PARENT")
+	return ""
+}
+
 // The phase 5 done-when on a real engine: a macvlan network made through
 // Fleetling inspects the same as one made with `docker network create`.
 func TestIntegrationMacvlanMatchesCLI(t *testing.T) {
@@ -70,7 +88,7 @@ func TestIntegrationMacvlanMatchesCLI(t *testing.T) {
 	}
 	parent := os.Getenv("FLEETLING_IT_PARENT")
 	if parent == "" {
-		parent = "eth0"
+		parent = defaultRouteInterface(t)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()

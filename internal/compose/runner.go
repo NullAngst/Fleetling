@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // Runner builds and runs `docker compose` commands. Every stack action goes
@@ -62,6 +64,17 @@ func (r Runner) Env(t Target) []string {
 	return env
 }
 
+// StopGently makes a docker command end with SIGTERM when its context
+// ends, and SIGKILL ten seconds later if it is still there. The docker
+// binary runs compose and buildx as child processes. Killed outright, it
+// can't stop them, and they are left behind: in the Fleetling container
+// nothing reaps those, so each one stays around as a zombie.
+func StopGently(c *exec.Cmd) *exec.Cmd {
+	c.Cancel = func() error { return c.Process.Signal(syscall.SIGTERM) }
+	c.WaitDelay = 10 * time.Second
+	return c
+}
+
 // Command builds an exec.Cmd. Arguments are passed separately, never
 // through a shell.
 func (r Runner) Command(ctx context.Context, t Target, cmd ...string) *exec.Cmd {
@@ -70,7 +83,7 @@ func (r Runner) Command(ctx context.Context, t Target, cmd ...string) *exec.Cmd 
 	if bin == "" {
 		bin = "docker"
 	}
-	c := exec.CommandContext(ctx, bin, args[1:]...)
+	c := StopGently(exec.CommandContext(ctx, bin, args[1:]...))
 	c.Env = r.Env(t)
 	c.Dir = t.Dir
 	return c
@@ -83,7 +96,7 @@ func (r Runner) Plain(ctx context.Context, host string, podman bool, args ...str
 	if bin == "" {
 		bin = "docker"
 	}
-	c := exec.CommandContext(ctx, bin, args...)
+	c := StopGently(exec.CommandContext(ctx, bin, args...))
 	c.Env = r.Env(Target{Host: host, Podman: podman})
 	return c
 }
@@ -113,9 +126,9 @@ func (r Runner) Validate(ctx context.Context, t Target, composeText, envText str
 	if bin == "" {
 		bin = "docker"
 	}
-	c := exec.CommandContext(ctx, bin, "compose",
+	c := StopGently(exec.CommandContext(ctx, bin, "compose",
 		"-p", t.Project, "--project-directory", t.Dir, "-f", "-",
-		"--env-file", envFile.Name(), "--ansi", "never", "config", "-q")
+		"--env-file", envFile.Name(), "--ansi", "never", "config", "-q"))
 	c.Env = r.Env(t)
 	c.Dir = dir
 	c.Stdin = strings.NewReader(composeText)
@@ -135,7 +148,19 @@ func (r Runner) Validate(ctx context.Context, t Target, composeText, envText str
 // ResolvedConfig runs `docker compose config --format json` for a stack on
 // disk and returns the raw JSON.
 func (r Runner) ResolvedConfig(ctx context.Context, t Target) ([]byte, error) {
+	return r.resolvedConfig(r.Command(ctx, t, "config", "--format", "json"))
+}
+
+// FullConfig is ResolvedConfig with every profile switched on. Compose
+// leaves services behind an inactive profile out of its output, and the
+// paths those name are still in use.
+func (r Runner) FullConfig(ctx context.Context, t Target) ([]byte, error) {
 	c := r.Command(ctx, t, "config", "--format", "json")
+	c.Env = append(c.Env, "COMPOSE_PROFILES=*")
+	return r.resolvedConfig(c)
+}
+
+func (r Runner) resolvedConfig(c *exec.Cmd) ([]byte, error) {
 	var stderr bytes.Buffer
 	c.Stderr = &stderr
 	out, err := c.Output()

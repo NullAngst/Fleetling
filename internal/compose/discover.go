@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -164,7 +163,7 @@ func projectFor(f Folder, top *topLevel) (string, string) {
 	if f.Meta != nil {
 		return f.Meta.Project, "metadata"
 	}
-	if b, err := readSmall(filepath.Join(f.Dir, ".env")); err == nil {
+	if b, err := ReadFile(filepath.Join(f.Dir, ".env")); err == nil {
 		if vars, err := ParseEnv(bytes.NewReader(b)); err == nil {
 			if v := EnvMap(vars)["COMPOSE_PROJECT_NAME"]; v != "" && ValidProject(v) == nil {
 				return v, ".env"
@@ -180,7 +179,7 @@ func projectFor(f Folder, top *topLevel) (string, string) {
 
 // ReadMeta reads and checks <dir>/.fleetling.toml.
 func ReadMeta(dir string) (*Meta, error) {
-	b, err := readSmall(filepath.Join(dir, MetaFile))
+	b, err := ReadFile(filepath.Join(dir, MetaFile))
 	if err != nil {
 		return nil, err
 	}
@@ -215,58 +214,35 @@ type topLevel struct {
 // readTopLevel pulls the few top-level facts discovery needs out of a
 // compose file without interpreting it. Full resolution is Compose's job.
 func readTopLevel(path string) (*topLevel, error) {
-	b, err := readSmall(path)
+	b, err := ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(b, &doc); err != nil {
+	m, err := YAMLRoot(b)
+	if err != nil {
 		return nil, err
 	}
 	t := &topLevel{}
-	if len(doc.Content) == 0 {
+	if m == nil {
 		return t, nil // empty file
 	}
-	m := doc.Content[0]
 	if m.Kind != yaml.MappingNode {
 		return nil, errors.New("top level is not a mapping")
 	}
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		k, v := m.Content[i], m.Content[i+1]
-		switch k.Value {
+	for _, p := range Pairs(m) {
+		switch p.Key {
 		case "name":
-			if v.Kind == yaml.ScalarNode {
-				t.name = v.Value
-			}
+			t.name = Scalar(p.Value)
 		case "include":
 			t.hasInclude = true
 		case "services":
-			if v.Kind != yaml.MappingNode {
-				continue
-			}
-			for j := 0; j+1 < len(v.Content); j += 2 {
-				t.services = append(t.services, v.Content[j].Value)
+			for _, svc := range Pairs(p.Value) {
+				t.services = append(t.services, svc.Key)
 			}
 		}
 	}
 	slices.Sort(t.services)
 	return t, nil
-}
-
-func readSmall(path string) ([]byte, error) {
-	fh, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer fh.Close()
-	b, err := io.ReadAll(io.LimitReader(fh, maxReadSize+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(b) > maxReadSize {
-		return nil, fmt.Errorf("%s is larger than %d bytes", filepath.Base(path), maxReadSize)
-	}
-	return b, nil
 }
 
 func fileExists(path string) bool {

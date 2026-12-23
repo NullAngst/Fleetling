@@ -31,7 +31,12 @@ var funcs = template.FuncMap{
 	"sub":       func(a, b int) int { return a - b },
 	"deref":     func(p *int) int { return *p },
 	"hasPrefix": strings.HasPrefix,
-	"list":      func(v ...string) []string { return v },
+	// isStack tells an action log target that has a stack page from image/x,
+	// network/x and the like, which have none.
+	"isStack": func(target string) bool {
+		return !strings.Contains(target, "/") && target != "images" && target != "volumes"
+	},
+	"list": func(v ...string) []string { return v },
 	// actionGroup sorts container actions into toolbar groups.
 	"actionGroup": func(key string) string {
 		switch key {

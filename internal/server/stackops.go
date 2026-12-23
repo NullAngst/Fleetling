@@ -25,7 +25,7 @@ type stackAction struct {
 
 var stackActions = []stackAction{
 	{Key: "deploy", Label: "Deploy", Steps: [][]string{{"up", "-d"}}, Tracks: true},
-	{Key: "update", Label: "Update", Steps: [][]string{{"pull"}, {"up", "-d"}}, Tracks: true},
+	{Key: "update", Label: "Update", Steps: [][]string{pullCmd, {"up", "-d"}}, Tracks: true},
 	{Key: "restart", Label: "Restart", Steps: [][]string{{"restart"}}},
 	{Key: "recreate", Label: "Recreate", Steps: [][]string{{"up", "-d", "--force-recreate"}}, Tracks: true},
 	{Key: "start", Label: "Start", Steps: [][]string{{"start"}}},
@@ -216,6 +216,7 @@ func (s *Server) logFileAction(ctx context.Context, target, engineSlot, what str
 		exit, out = 1, err.Error()
 	}
 	now := s.now()
+	ctx = context.WithoutCancel(ctx) // it happened, whether the browser is still there or not
 	id, e := s.store.StartAction(ctx, store.Action{Started: now, Target: target, Engine: engineSlot, Command: what})
 	if e == nil {
 		e = s.store.FinishAction(ctx, id, now, exit, out)

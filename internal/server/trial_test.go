@@ -169,3 +169,20 @@ func TestPortainerTrialRevertNeedsPortainer(t *testing.T) {
 		t.Error("trial dropped")
 	}
 }
+
+// An engine that doesn't answer is no proof that Portainer is gone. Ending
+// the trial on it would drop the only record of how to go back.
+func TestPortainerTrialFinishNeedsDocker(t *testing.T) {
+	h, b, fe, pt := importHarness(t)
+	importBoth(t, b, pt.URL)
+	b.do("POST", "/import/retire", url.Values{"csrf": {b.token("/import")}}, nil)
+	tok := b.token("/import/trial")
+	fe.Close()
+	w := b.do("POST", "/import/trial/finish", url.Values{"csrf": {tok}}, nil)
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "Could not reach Docker") {
+		t.Errorf("finish without Docker: %d", w.Code)
+	}
+	if tr, _ := h.s.loadTrial(context.Background()); tr == nil {
+		t.Error("trial dropped")
+	}
+}

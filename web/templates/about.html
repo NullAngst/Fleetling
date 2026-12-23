@@ -14,7 +14,7 @@
   <div><dt>Source</dt><dd><a href="{{$d.Repo}}">{{$d.Repo}}</a></dd></div>
   <div><dt>License</dt><dd>GPL-3.0</dd></div>
 </dl>
-<p class="muted small">Versions go 1.0.0, 1.1.0 and up to 1.9.0, then 2.0.0: each release bumps the middle number, and after 9 the first one. The version lives in the <span class="mono">VERSION</span> file at the top of the repository. <a href="/updates">Check for updates</a> or read <a href="{{$d.Repo}}/blob/main/changes.md">what changed</a>.</p>
+<p class="muted small">Versions go 1.0.0, 1.1.0 and up to 1.9.0, then 2.0.0: each release bumps the middle number, and after 9 the first one. The version lives in the <span class="mono">VERSION</span> file at the top of the repository. <a href="/updates">Check for updates</a> or read <a href="{{$d.Repo}}/blob/main/CHANGELOG.md">what changed</a>.</p>
 
 <h2>This build</h2>
 <div class="table-wrap">
@@ -51,7 +51,7 @@
     <tr><th>This connection</th><td>{{if $d.TLS}}HTTPS{{else}}plain HTTP <span class="muted small">(TLS is off here, or a proxy in front ends it)</span>{{end}}</td></tr>
     <tr><th>Trusted proxies</th><td class="mono">{{if $d.Proxies}}{{join $d.Proxies ", "}}{{else}}<span class="muted">none</span>{{end}}</td></tr>
     <tr><th>Extra origins</th><td class="mono">{{if $d.Origins}}{{join $d.Origins ", "}}{{else}}<span class="muted">none</span>{{end}}</td></tr>
-    <tr><th>GitHub version check</th><td>{{if $d.GitHubOff}}off{{else}}on, at most every 6 hours{{end}} <a class="small" href="/updates">change</a></td></tr>
+    <tr><th>GitHub version check</th><td>{{if $d.GitHubOff}}off{{else}}on, at most every 6 hours, 10 minutes after a failed try{{end}} <a class="small" href="/updates">change</a></td></tr>
   </tbody>
 </table>
 </div>

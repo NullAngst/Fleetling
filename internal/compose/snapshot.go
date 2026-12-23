@@ -53,7 +53,7 @@ func TakeSnapshot(f Folder) (Snapshot, error) {
 	var composeText []byte
 	if f.ComposeFile != "" {
 		paths = append([]string{f.ComposeFile}, paths...)
-		if b, err := readSmall(filepath.Join(f.Dir, f.ComposeFile)); err == nil {
+		if b, err := ReadFile(filepath.Join(f.Dir, f.ComposeFile)); err == nil {
 			composeText = b
 			paths = append(paths, referencedFiles(b)...)
 		}
@@ -103,7 +103,7 @@ func displayPath(dir, abs string) string {
 // content Compose will read. A folder where a file should be counts as a
 // change too.
 func fileState(path string) (FileState, error) {
-	fh, err := os.Open(path)
+	fh, err := openFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return FileState{}, nil
 	}
@@ -155,78 +155,69 @@ func StateOf(data []byte) FileState {
 // include and extends. Paths are as written; relative ones resolve against
 // the stack folder, the same as Compose resolves them.
 func referencedFiles(composeText []byte) []string {
-	var doc yaml.Node
-	if yaml.Unmarshal(composeText, &doc) != nil || len(doc.Content) == 0 {
+	root, err := YAMLRoot(composeText)
+	if err != nil {
 		return nil
 	}
-	root := doc.Content[0]
 	var out []string
-	add := func(n *yaml.Node) {
-		if n != nil && n.Kind == yaml.ScalarNode && n.Value != "" && !strings.Contains(n.Value, "$") {
-			out = append(out, n.Value)
+	add := func(p string) {
+		if p != "" && !strings.Contains(p, "$") {
+			out = append(out, p)
 		}
 	}
-	// include: - path | - path: [a, b] | - path: a
-	if inc := mapValue(root, "include"); inc != nil && inc.Kind == yaml.SequenceNode {
-		for _, it := range inc.Content {
-			switch it.Kind {
-			case yaml.ScalarNode:
-				add(it)
-			case yaml.MappingNode:
-				p := mapValue(it, "path")
-				if p != nil && p.Kind == yaml.SequenceNode {
-					for _, x := range p.Content {
-						add(x)
-					}
-				} else {
-					add(p)
-				}
-				if ef := mapValue(it, "env_file"); ef != nil {
-					addEnvFiles(ef, add)
-				}
-			}
+	for _, it := range Items(MapValue(root, "include")) {
+		for _, p := range includePaths(it) {
+			add(p)
+		}
+		for _, p := range envFiles(MapValue(it, "env_file")) {
+			add(p)
 		}
 	}
-	if svcs := mapValue(root, "services"); svcs != nil && svcs.Kind == yaml.MappingNode {
-		for i := 1; i < len(svcs.Content); i += 2 {
-			svc := svcs.Content[i]
-			if ef := mapValue(svc, "env_file"); ef != nil {
-				addEnvFiles(ef, add)
-			}
-			if ext := mapValue(svc, "extends"); ext != nil && ext.Kind == yaml.MappingNode {
-				add(mapValue(ext, "file"))
-			}
+	for _, svc := range Pairs(MapValue(root, "services")) {
+		for _, p := range envFiles(MapValue(svc.Value, "env_file")) {
+			add(p)
 		}
+		add(Scalar(MapValue(MapValue(svc.Value, "extends"), "file")))
 	}
 	return out
 }
 
-// env_file: path | [path, ...] | [{path: ..., required: false}, ...]
-func addEnvFiles(n *yaml.Node, add func(*yaml.Node)) {
-	switch n.Kind {
-	case yaml.ScalarNode:
-		add(n)
-	case yaml.SequenceNode:
-		for _, it := range n.Content {
-			if it.Kind == yaml.MappingNode {
-				add(mapValue(it, "path"))
-			} else {
-				add(it)
-			}
-		}
+// includePaths reads one include: entry, a path or {path: a} or
+// {path: [a, b]}.
+func includePaths(n *yaml.Node) []string {
+	if n.Kind == yaml.MappingNode {
+		n = MapValue(n, "path")
 	}
+	return scalars(n)
 }
 
-func mapValue(m *yaml.Node, key string) *yaml.Node {
-	if m == nil || m.Kind != yaml.MappingNode {
-		return nil
+// envFiles reads env_file: path | [path, ...] | [{path: ..., required: false}, ...]
+func envFiles(n *yaml.Node) []string {
+	var out []string
+	for _, it := range Items(n) {
+		if it.Kind == yaml.MappingNode {
+			it = MapValue(it, "path")
+		}
+		out = append(out, scalars(it)...)
 	}
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			return m.Content[i+1]
+	if n != nil && n.Kind == yaml.ScalarNode {
+		out = scalars(n)
+	}
+	return out
+}
+
+// scalars reads a value that may be one string or a list of them.
+func scalars(n *yaml.Node) []string {
+	if s := Scalar(n); s != "" {
+		return []string{s}
+	}
+	var out []string
+	for _, it := range Items(n) {
+		if s := Scalar(it); s != "" {
+			out = append(out, s)
 		}
 	}
-	return nil
+	return out
 }
 
 // FileChange is one file that differs between an approved snapshot and now.

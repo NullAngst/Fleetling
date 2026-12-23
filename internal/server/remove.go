@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -103,6 +102,9 @@ type refScope struct {
 	slot        string
 	service     string // container removal: only this service's lines in its own stack don't count
 	containerID string
+	// afterDown: `down` has run. It leaves containers of services behind an
+	// inactive profile alone, so one that is still there counts now.
+	afterDown bool
 }
 
 // referenceIndex lists every host path something else still uses: other
@@ -154,7 +156,7 @@ func (s *Server) referenceIndex(ctx context.Context, st store.Settings, sc refSc
 			if c.ID == sc.containerID {
 				continue
 			}
-			if sc.service == "" && sc.project != "" && c.Project == sc.project && ep.Slot == sc.slot {
+			if !sc.afterDown && sc.service == "" && sc.project != "" && c.Project == sc.project && ep.Slot == sc.slot {
 				continue // the stack's own containers; down removes them first
 			}
 			for _, m := range c.Mounts {
@@ -209,7 +211,7 @@ func (s *Server) folderRefs(ctx context.Context, st store.Settings, f compose.Fo
 	h, _, _ := engine.NormalizeHost(host)
 	t := compose.Target{Project: f.Project, Dir: f.Dir, File: f.ComposeFile, Host: h}
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	cfg, cfgErr := s.runner.ResolvedConfig(cctx, t)
+	cfg, cfgErr := s.runner.FullConfig(cctx, t)
 	cancel()
 	if cfgErr == nil {
 		if rs, err := compose.ConfigReferences(cfg); err == nil {
@@ -224,7 +226,7 @@ func (s *Server) folderRefs(ctx context.Context, st store.Settings, f compose.Fo
 	// The file as written: include and extends files, and everything
 	// again in case Compose couldn't read it.
 	var notes []string
-	text, err := os.ReadFile(filepath.Join(f.Dir, f.ComposeFile))
+	text, err := compose.ReadFile(filepath.Join(f.Dir, f.ComposeFile))
 	if err != nil {
 		return refs, []string{"could not read " + filepath.Join(f.Dir, f.ComposeFile) + ": " + err.Error()}
 	}
@@ -573,7 +575,7 @@ func (s *Server) stackRemove(w http.ResponseWriter, r *http.Request) {
 	}
 	steps := []compose.Step{{Cmd: s.runner.Command(s.base, t, down...)}}
 	if len(rf.paths) > 0 {
-		steps = append(steps, s.deleteStep(st, f.Name, d.Slot, refScope{stackDir: f.Dir, project: t.Project, slot: d.Slot}, orderPaths(rf.paths, f.Dir), f))
+		steps = append(steps, s.deleteStep(st, f.Name, d.Slot, refScope{stackDir: f.Dir, project: t.Project, slot: d.Slot, afterDown: true}, orderPaths(rf.paths, f.Dir), f))
 	}
 	job, err := s.startLogged(ctx, compose.JobSpec{Target: f.Name, Engine: d.Slot, Label: "Remove " + d.Name, Back: "/", Steps: steps})
 	if err != nil {
@@ -652,7 +654,7 @@ func (s *Server) deleteStep(st store.Settings, target, slot string, sc refScope,
 func (s *Server) startLogged(ctx context.Context, spec compose.JobSpec) (*compose.Job, error) {
 	var lines []string
 	for _, st := range spec.Steps {
-		if st.Cmd != nil {
+		if st.Cmd != nil && st.Show == "" {
 			lines = append(lines, compose.Quote(append([]string{"docker"}, st.Cmd.Args[1:]...)))
 		} else {
 			lines = append(lines, st.Show)

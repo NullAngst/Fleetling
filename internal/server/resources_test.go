@@ -156,3 +156,23 @@ func TestFilterIfaces(t *testing.T) {
 		t.Errorf("%v", got)
 	}
 }
+
+// The networks page names containers, so the check for Fleetling's own has
+// to work by name.
+func TestNetworkDisconnectRefusesFleetling(t *testing.T) {
+	h, b, fe := resourceHarness(t)
+	h.inCtr = true
+	id := strings.Repeat("77", 32)
+	h.s.selfIDs = func() []string { return []string{id[:12]} }
+	fe.Add(&enginetest.Container{ID: id, Name: "fleetling", Image: "fleetling:local", Running: true, Networks: []string{"lan"}})
+	tok := b.token("/networks")
+	for _, ctr := range []string{"fleetling", id, id[:12]} {
+		w := b.do("POST", "/networks/docker/n2/disconnect", url.Values{"csrf": {tok}, "container": {ctr}}, nil)
+		if w.Code != http.StatusConflict {
+			t.Errorf("disconnect %s: %d", ctr, w.Code)
+		}
+	}
+	if w := b.do("POST", "/networks/docker/n2/disconnect", url.Values{"csrf": {tok}, "container": {"plex"}}, nil); w.Code != http.StatusSeeOther {
+		t.Errorf("disconnect plex: %d %s", w.Code, w.Body.String())
+	}
+}

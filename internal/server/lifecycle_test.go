@@ -30,6 +30,7 @@ case " $* " in
     case "$input" in *INVALID*) echo "services.app additional property bogus is not allowed" >&2; exit 15;; esac
     exit 0;;
   *" config --format json "*)
+    if [ -f .fake-config-fails ]; then echo "yaml: line 3: found a tab character" >&2; exit 15; fi
     # A stack folder can carry its own resolved config for the test.
     if [ -f .fake-config.json ]; then cat .fake-config.json; exit 0; fi
     printf '{"services":{"app":{"volumes":[{"type":"bind","source":"%s"}]}}}\n' "$FAKE_BIND"; exit 0;;
@@ -48,8 +49,18 @@ case " $* " in
       mkdir -p "$FAKE_LATE_DIR"
       printf 'services:\n  late:\n    image: x\n    volumes:\n      - %s:/d\n' "$FAKE_LATE_BIND" > "$FAKE_LATE_DIR/compose.yaml"
     fi
+    # The fake engine drops the containers that wait for this file.
+    [ "${FAKE_DOWN_EXIT:-0}" = 0 ] && : > "$FAKE_DOCKER_LOG.down"
     echo " Container app-1  Removed"; exit "${FAKE_DOWN_EXIT:-0}";;
-  *" logs "*) echo "app-1  | hello from app"; echo "db-1   | ready"; exit 0;;
+  *" logs "*)
+    echo "app-1  | hello from app"; echo "db-1   | ready"
+    # logs -f on a stack that never stops talking.
+    if [ -n "$FAKE_LOGS_PID" ]; then
+      echo $$ > "$FAKE_LOGS_PID"
+      while :; do echo "app-1  | tick"; done
+    fi
+    exit 0;;
+  *" build "*) echo "#1 [internal] load git source $*"; exit 0;;
 esac
 exit 0
 `
@@ -118,7 +129,7 @@ func TestStackLifecycle(t *testing.T) {
 	// The stack page shows Running-ish state, the actions and their commands.
 	h.engines[store.DefaultDockerHost].containers = []compose.Container{{Project: "test-stack", Service: "app", WorkingDir: dir, Running: true}}
 	page := b.do("GET", "/stacks/test-stack", nil, nil).Body.String()
-	for _, want := range []string{"Running", "docker compose -p test-stack --project-directory " + dir, "pull &amp;&amp; docker compose", "Down"} {
+	for _, want := range []string{"Running", "docker compose -p test-stack --project-directory " + dir, "pull --ignore-buildable &amp;&amp; docker compose", "Down"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("stack page missing %q", want)
 		}
@@ -161,7 +172,7 @@ func TestStackLifecycle(t *testing.T) {
 		cmds = append(cmds, a.Command)
 	}
 	all := strings.Join(cmds, "\n")
-	for _, want := range []string{"fleetling: create stack test-stack", " up -d", " pull\n", " down"} {
+	for _, want := range []string{"fleetling: create stack test-stack", " up -d", " pull --ignore-buildable\n", " down"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("action log missing %q:\n%s", want, all)
 		}
